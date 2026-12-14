@@ -1,0 +1,13 @@
+{
+  "appId": "com.athar.whatsapprecovery",
+  "appName": "أثر",
+  "webDir": "dist",
+  "android": {
+    "allowMixedContent": false,
+    "captureInput": true,
+    "webContentsDebuggingEnabled": false
+  },
+  "server": {
+    "androidScheme": "https"
+  }
+}

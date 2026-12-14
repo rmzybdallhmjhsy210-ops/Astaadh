@@ -58,7 +58,7 @@ jobs:
           cp android-native/NotificationRecoveryService.java "$PKG_DIR/"
           cp android-native/WhatsAppRecoveryPlugin.java "$PKG_DIR/"
           cp android-native/MainActivity.java "$PKG_DIR/"
-          # Patches AndroidManifest.xml with notification listener & media permissions
+          node scripts/patch-android-manifest.mjs
 
       - name: Build Debug APK with Gradle
         run: |
@@ -76,24 +76,22 @@ jobs:
   {
     id: 'capacitor',
     label: 'إعداد Capacitor',
-    fileName: 'capacitor.config.ts',
-    path: 'capacitor.config.ts',
-    language: 'typescript',
-    content: `const config = {
-  appId: 'com.athar.whatsapprecovery',
-  appName: 'أثر — استرجاع رسائل الواتساب',
-  webDir: 'dist',
-  android: {
-    allowMixedContent: false,
-    captureInput: true,
-    webContentsDebuggingEnabled: false,
+    fileName: 'capacitor.config.json',
+    path: 'capacitor.config.json',
+    language: 'json',
+    content: `{
+  "appId": "com.athar.whatsapprecovery",
+  "appName": "أثر",
+  "webDir": "dist",
+  "android": {
+    "allowMixedContent": false,
+    "captureInput": true,
+    "webContentsDebuggingEnabled": false
   },
-  server: {
-    androidScheme: 'https',
-  },
-};
-
-export default config;`,
+  "server": {
+    "androidScheme": "https"
+  }
+}`,
   },
   {
     id: 'service',

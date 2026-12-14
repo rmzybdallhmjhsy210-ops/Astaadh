@@ -42,33 +42,7 @@ jobs:
           cp android-native/NotificationRecoveryService.java "$PKG_DIR/"
           cp android-native/WhatsAppRecoveryPlugin.java "$PKG_DIR/"
           cp android-native/MainActivity.java "$PKG_DIR/"
-          node -e '
-            const fs = require("fs");
-            const manifestPath = "android/app/src/main/AndroidManifest.xml";
-            let xml = fs.readFileSync(manifestPath, "utf8");
-            const perms = `
-    <uses-permission android:name="android.permission.READ_EXTERNAL_STORAGE" android:maxSdkVersion="32" />
-    <uses-permission android:name="android.permission.READ_MEDIA_IMAGES" />
-    <uses-permission android:name="android.permission.READ_MEDIA_AUDIO" />
-    <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
-    <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />`;
-            if (!xml.includes("BIND_NOTIFICATION_LISTENER_SERVICE")) {
-              xml = xml.replace("<application", perms + "\n    <application");
-              xml = xml.replace("<application", "<application android:requestLegacyExternalStorage=\"true\"");
-              const serviceBlock = `
-        <service
-            android:name="com.athar.whatsapprecovery.NotificationRecoveryService"
-            android:label="أثر — مستمع استرجاع رسائل الواتساب"
-            android:permission="android.permission.BIND_NOTIFICATION_LISTENER_SERVICE"
-            android:exported="true">
-            <intent-filter>
-                <action android:name="android.service.notification.NotificationListenerService" />
-            </intent-filter>
-        </service>`;
-              xml = xml.replace("</application>", serviceBlock + "\n    </application>");
-              fs.writeFileSync(manifestPath, xml, "utf8");
-            }
-          '
+          node scripts/patch-android-manifest.mjs
 
       - name: Build Debug APK with Gradle
         run: |
