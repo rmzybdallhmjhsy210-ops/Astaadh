@@ -1,19 +1,36 @@
-// Best-effort client-side scanner for unencrypted WhatsApp msgstore.db (SQLite 3)
+// Full-file scanner for unencrypted WhatsApp msgstore.db (SQLite 3, including freelist/deleted page slack)
 // and honest detector for WhatsApp .crypt14 / .crypt15 encrypted backups.
+
+export interface SqliteExtractedSnippet {
+  id: string;
+  text: string;
+  detectedType: 'text' | 'audio' | 'image';
+  isArabic: boolean;
+}
 
 export interface SqliteScanResult {
   format: 'sqlite3_unencrypted' | 'whatsapp_crypt14_15' | 'unknown';
   fileName: string;
   fileSize: number;
-  extractedSnippets: Array<{
-    id: string;
-    text: string;
-    detectedType: 'text' | 'audio' | 'image';
-  }>;
+  extractedSnippets: SqliteExtractedSnippet[];
   diagnosticMessage: string;
 }
 
 const SQLITE_HEADER = 'SQLite format 3';
+
+function isLikelySchemaOrNoise(text: string): boolean {
+  if (/^(CREATE |PRAGMA|sqlite_|INSERT |SELECT |DROP |ALTER |INDEX |TRIGGER |BEGIN |COMMIT )/i.test(text)) {
+    return true;
+  }
+  if (/^[0-9\s\-_:/.+,()]+$/.test(text)) return true;
+  if (/^(com\.whatsapp|s\.whatsapp\.net|@s\.whatsapp\.net|@g\.us|status@broadcast)/i.test(text)) {
+    return true;
+  }
+  if (/^(key_id|key_remote_jid|media_wa_type|receipt_server_timestamp|message_add_on)/i.test(text)) {
+    return true;
+  }
+  return false;
+}
 
 export function scanMsgstoreBuffer(buffer: ArrayBuffer, fileName: string): SqliteScanResult {
   const bytes = new Uint8Array(buffer);
@@ -27,7 +44,7 @@ export function scanMsgstoreBuffer(buffer: ArrayBuffer, fileName: string): Sqlit
       fileSize: bytes.byteLength,
       extractedSnippets: [],
       diagnosticMessage:
-        'هذا الملف مشفر بتشفير WhatsApp AES-GCM (.crypt14 / .crypt15). لا يمكن فكه دون ملف المفتاح key من مجلد النظام المحمي أو مفتاح النسخة المشفر ذي 64 خانة.',
+        'هذا الملف مشفر بتشفير WhatsApp AES-GCM (.crypt14 / .crypt15). لفك تشفيره أولاً استخدم مفتاح النسخة المشفر ذي 64 خانة أو أداة wa-crypt-tools للحصول على ملف msgstore.db غير المشفر، ثم أعد فحصه هنا لاستخراج النصوص المحذوفة من صفحات SQLite.',
     };
   }
 
@@ -38,43 +55,56 @@ export function scanMsgstoreBuffer(buffer: ArrayBuffer, fileName: string): Sqlit
       fileSize: bytes.byteLength,
       extractedSnippets: [],
       diagnosticMessage:
-        'الملف المحدد ليس قاعدة بيانات SQLite غير مشفرة (msgstore.db). تأكد من اختيار ملف msgstore.db مفكوك التشفير أو أرشيف .txt/.zip.',
+        'الملف المحدد ليس قاعدة بيانات SQLite غير مشفرة (msgstore.db). تأكد من اختيار ملف msgstore.db مفكوك التشفير أو ملف محادثة .txt/.zip.',
     };
   }
 
-  // Scan printable UTF-8 runs inside SQLite pages (up to first 4 MB for browser responsiveness)
-  const sliceLen = Math.min(bytes.byteLength, 4 * 1024 * 1024);
-  const decoded = new TextDecoder('utf-8', { fatal: false }).decode(bytes.slice(0, sliceLen));
-
-  // Extract meaningful Arabic or Latin chat-like runs (>= 8 chars, avoiding SQL schema keywords)
-  const runs = decoded.match(/[\u0600-\u06FFa-zA-Z0-9\s.,!?؟،:\-_/]{8,260}/g) || [];
   const seen = new Set<string>();
-  const extractedSnippets: SqliteScanResult['extractedSnippets'] = [];
+  const extractedSnippets: SqliteExtractedSnippet[] = [];
+  const decoder = new TextDecoder('utf-8', { fatal: false });
+  const chunkSize = 2 * 1024 * 1024;
+  const maxBytesToScan = Math.min(bytes.byteLength, 32 * 1024 * 1024);
 
-  for (const rawRun of runs) {
-    const clean = rawRun.trim();
-    if (clean.length < 8) continue;
-    if (/^(CREATE TABLE|CREATE INDEX|PRAGMA|sqlite_|INSERT INTO|SELECT |DROP )/i.test(clean)) continue;
-    if (/^[0-9\s\-_:/.]+$/.test(clean)) continue;
-    if (seen.has(clean)) continue;
-    seen.add(clean);
+  for (let offset = 0; offset < maxBytesToScan && extractedSnippets.length < 250; offset += chunkSize) {
+    const end = Math.min(maxBytesToScan, offset + chunkSize);
+    const decoded = decoder.decode(bytes.slice(offset, end));
+    const runs = decoded.match(/[\u0600-\u06FFa-zA-Z0-9\s.,!?؟،:\-_/()"'«»]{6,400}/g) || [];
 
-    const lower = clean.toLowerCase();
-    let detectedType: 'text' | 'audio' | 'image' = 'text';
-    if (lower.includes('.opus') || lower.includes('ptt-') || lower.includes('audio/')) {
-      detectedType = 'audio';
-    } else if (lower.includes('.jpg') || lower.includes('img-') || lower.includes('image/')) {
-      detectedType = 'image';
+    for (const rawRun of runs) {
+      const clean = rawRun.trim();
+      if (clean.length < 6) continue;
+      if (isLikelySchemaOrNoise(clean)) continue;
+      if (seen.has(clean)) continue;
+
+      const hasArabic = /[\u0600-\u06FF]/.test(clean);
+      const hasSpaces = /\s/.test(clean);
+      // Skip random short alphanumeric tokens without spaces unless media filename
+      if (!hasArabic && !hasSpaces && !/\.(opus|ogg|mp3|m4a|jpg|jpeg|png|webp)$/i.test(clean)) {
+        continue;
+      }
+
+      seen.add(clean);
+      const lower = clean.toLowerCase();
+      let detectedType: 'text' | 'audio' | 'image' = 'text';
+      if (lower.includes('.opus') || lower.includes('ptt-') || lower.includes('audio/')) {
+        detectedType = 'audio';
+      } else if (lower.includes('.jpg') || lower.includes('img-') || lower.includes('image/')) {
+        detectedType = 'image';
+      }
+
+      extractedSnippets.push({
+        id: `sql-${extractedSnippets.length + 1}`,
+        text: clean,
+        detectedType,
+        isArabic: hasArabic,
+      });
+
+      if (extractedSnippets.length >= 250) break;
     }
-
-    extractedSnippets.push({
-      id: `sql-${extractedSnippets.length + 1}`,
-      text: clean,
-      detectedType,
-    });
-
-    if (extractedSnippets.length >= 60) break;
   }
+
+  // Prioritize Arabic & multi-word text snippets at the top
+  extractedSnippets.sort((a, b) => Number(b.isArabic) - Number(a.isArabic));
 
   return {
     format: 'sqlite3_unencrypted',
@@ -83,7 +113,7 @@ export function scanMsgstoreBuffer(buffer: ArrayBuffer, fileName: string): Sqlit
     extractedSnippets,
     diagnosticMessage:
       extractedSnippets.length > 0
-        ? `تم فحص قاعدة بيانات SQLite بنجاح واستخراج ${extractedSnippets.length} سجلًا نصيًا ومرجع وسائط.`
+        ? `تم مسح صفحات SQLite (بما فيها المساحات الحرة غير المفرّغة) واستخراج ${extractedSnippets.length} سجلًا نصيًا ومرجع وسائط.`
         : 'تم التعرف على ترويسة SQLite 3، لكن لم يتم العثور على نصوص رسائل مقروءة داخل الصفحات المفحوصة.',
   };
 }

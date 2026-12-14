@@ -1,24 +1,25 @@
-import React, { useState } from 'react';
+import React, { useMemo, useState } from 'react';
 import JSZip from 'jszip';
 import {
-  Archive,
   CheckCircle2,
   Database,
   FileAudio,
   FileText,
   FolderSearch,
-  Info,
+  MessageSquarePlus,
+  Search,
+  ShieldCheck,
   Upload,
 } from 'lucide-react';
 import { RecoveredMessage } from '../types/recovery';
 import { createVoiceNoteWavDataUrl } from '../utils/audioSynth';
 import { sha256Hex } from '../utils/cryptoVault';
-import { scanMsgstoreBuffer } from '../utils/sqliteScanner';
 import {
   isNativeAndroidRuntime,
   requestAndroidStorageAccess,
   scanAndroidPreInstallMedia,
 } from '../utils/nativeBridge';
+import { scanMsgstoreBuffer } from '../utils/sqliteScanner';
 import { parseWhatsAppChatExport } from '../utils/whatsappParser';
 
 interface PreInstallRecoveryViewProps {
@@ -61,7 +62,154 @@ export const PreInstallRecoveryView: React.FC<PreInstallRecoveryViewProps> = ({
   const [isScanning, setIsScanning] = useState(false);
   const [scanSummaries, setScanSummaries] = useState<ScanLogSummary[]>([]);
   const [errorMsg, setErrorMsg] = useState('');
+  const [pastedText, setPastedText] = useState('');
+  const [pastedChatTitle, setPastedChatTitle] = useState('محادثة نصية مستعادة');
+  const [candidates, setCandidates] = useState<RecoveredMessage[]>([]);
+  const [selectedIds, setSelectedIds] = useState<Record<string, boolean>>({});
+  const [candidateSearch, setCandidateSearch] = useState('');
+  const [savedNotice, setSavedNotice] = useState('');
+
   const isApkRuntime = isNativeAndroidRuntime();
+
+  const filteredCandidates = useMemo(() => {
+    const q = candidateSearch.trim().toLowerCase();
+    if (!q) return candidates;
+    return candidates.filter((c) =>
+      `${c.sender} ${c.chatName} ${c.content}`.toLowerCase().includes(q)
+    );
+  }, [candidates, candidateSearch]);
+
+  const selectedCount = useMemo(
+    () => candidates.filter((c) => selectedIds[c.id]).length,
+    [candidates, selectedIds]
+  );
+
+  const stageCandidates = (items: RecoveredMessage[], autoSelectAll = true) => {
+    setCandidates((prev) => [...items, ...prev]);
+    if (autoSelectAll) {
+      setSelectedIds((prev) => {
+        const next = { ...prev };
+        for (const it of items) next[it.id] = true;
+        return next;
+      });
+    }
+    setSavedNotice('');
+  };
+
+  const handleSaveSelectedToVault = async () => {
+    const chosen = candidates.filter((c) => selectedIds[c.id]);
+    if (chosen.length === 0) {
+      setErrorMsg('حدّد رسالة واحدة على الأقل لحفظها في الخزنة المشفرة.');
+      return;
+    }
+    await onImportRecoveredBatch(chosen);
+    setSavedNotice(`تم حفظ ${chosen.length} رسالة مستعادة مشفرة في قسم «الرسائل المحذوفة».`);
+    setCandidates([]);
+    setSelectedIds({});
+  };
+
+  const handleAnalyzePastedText = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setErrorMsg('');
+    setSavedNotice('');
+    if (!pastedText.trim()) {
+      setErrorMsg('الصق نص محادثة واتساب المُصدّر أولاً ليتم تحليله.');
+      return;
+    }
+
+    const report = parseWhatsAppChatExport(pastedText, pastedChatTitle.trim() || 'محادثة نصية');
+    const extracted: RecoveredMessage[] = [];
+
+    if (report.entries.length > 0) {
+      for (let i = 0; i < report.entries.length; i++) {
+        const entry = report.entries[i];
+        const prevEntry = i > 0 ? report.entries[i - 1] : null;
+        const nextEntry = i < report.entries.length - 1 ? report.entries[i + 1] : null;
+
+        // Include deleted markers (with surrounding context) OR all text lines if user pasted raw important messages
+        if (entry.isDeletedMarker) {
+          const contextParts = [
+            `أثر رسالة محذوفة (${entry.body})`,
+            prevEntry ? `الرسالة السابقة (${prevEntry.sender}): ${prevEntry.body}` : '',
+            nextEntry ? `الرسالة اللاحقة (${nextEntry.sender}): ${nextEntry.body}` : '',
+          ].filter(Boolean);
+          const content = contextParts.join('\n');
+          const id = `paste-del-${Date.now()}-${i}`;
+          const hash = await sha256Hex(`${id}:${entry.sender}:${entry.isoTimestamp}:${content}`);
+          extracted.push({
+            id,
+            chatName: report.chatName,
+            sender: entry.sender,
+            type: 'text',
+            content,
+            sentAt: entry.isoTimestamp,
+            deletedAt: entry.isoTimestamp,
+            source: 'backup_archive',
+            isDeletedBySender: true,
+            isStarred: true,
+            sha256Hash: hash.slice(0, 16),
+          });
+        } else if (entry.type === 'text') {
+          const id = `paste-txt-${Date.now()}-${i}`;
+          const hash = await sha256Hex(`${id}:${entry.sender}:${entry.isoTimestamp}:${entry.body}`);
+          extracted.push({
+            id,
+            chatName: report.chatName,
+            sender: entry.sender,
+            type: 'text',
+            content: entry.body,
+            sentAt: entry.isoTimestamp,
+            deletedAt: entry.isoTimestamp,
+            source: 'backup_archive',
+            isDeletedBySender: true,
+            isStarred: false,
+            sha256Hash: hash.slice(0, 16),
+          });
+        }
+      }
+    } else {
+      // Fallback: raw lines without timestamps
+      const lines = pastedText
+        .split(/\r?\n/)
+        .map((l) => l.trim())
+        .filter((l) => l.length > 1);
+      for (let i = 0; i < lines.length; i++) {
+        const line = lines[i];
+        const id = `raw-${Date.now()}-${i}`;
+        const hash = await sha256Hex(`${id}:${line}`);
+        extracted.push({
+          id,
+          chatName: pastedChatTitle.trim() || 'نصوص مستعادة',
+          sender: pastedChatTitle.trim() || 'نص مسترجع',
+          type: 'text',
+          content: line,
+          sentAt: new Date().toISOString(),
+          deletedAt: new Date().toISOString(),
+          source: 'backup_archive',
+          isDeletedBySender: true,
+          isStarred: false,
+          sha256Hash: hash.slice(0, 16),
+        });
+      }
+    }
+
+    if (extracted.length === 0) {
+      setErrorMsg('لم يتم العثور على رسائل نصية صالحة داخل النص الملصق.');
+      return;
+    }
+
+    stageCandidates(extracted, true);
+    setScanSummaries((prev) => [
+      {
+        fileName: report.chatName,
+        recoveredCount: extracted.length,
+        deletedMarkersCount: report.deletedMarkersFound,
+        mediaRecoveredCount: 0,
+        details: `تم تحليل النص واستخراج ${extracted.length} رسالة نصية (${report.deletedMarkersFound} علامة حذف). راجعها أدناه ثم اضغط حفظ.`,
+      },
+      ...prev,
+    ]);
+  };
 
   const scanPhoneMediaFolders = async () => {
     setIsScanning(true);
@@ -74,7 +222,7 @@ export const PreInstallRecoveryView: React.FC<PreInstallRecoveryViewProps> = ({
       }
       const recovered = await scanAndroidPreInstallMedia();
       if (recovered.length > 0) {
-        await onImportRecoveredBatch(recovered);
+        stageCandidates(recovered, true);
       }
       setScanSummaries((prev) => [
         {
@@ -84,7 +232,7 @@ export const PreInstallRecoveryView: React.FC<PreInstallRecoveryViewProps> = ({
           mediaRecoveredCount: recovered.length,
           details:
             recovered.length > 0
-              ? `تم فحص مجلدات الواتساب على الهاتف واسترجاع ${recovered.length} ملفاً صوتياً وصورة.`
+              ? `تم العثور على ${recovered.length} ملف صوتي وصورة. راجعها أدناه واضغط حفظ.`
               : 'لم يتم العثور على ملفات وسائط متبقية في مجلد WhatsApp/Media.',
         },
         ...prev,
@@ -100,15 +248,15 @@ export const PreInstallRecoveryView: React.FC<PreInstallRecoveryViewProps> = ({
     if (!files || files.length === 0) return;
     setIsScanning(true);
     setErrorMsg('');
+    setSavedNotice('');
 
-    const imported: RecoveredMessage[] = [];
+    const staged: RecoveredMessage[] = [];
     const summaries: ScanLogSummary[] = [];
 
     try {
       for (const file of Array.from(files)) {
         const lower = file.name.toLowerCase();
 
-        // 1. WhatsApp Exported .zip archive (contains _chat.txt + media attachments)
         if (lower.endsWith('.zip')) {
           const zip = await JSZip.loadAsync(file);
           const mediaMap = new Map<string, { dataUrl: string; size: number; mime: string }>();
@@ -143,24 +291,28 @@ export const PreInstallRecoveryView: React.FC<PreInstallRecoveryViewProps> = ({
             const report = parseWhatsAppChatExport(chatTxt, chatTxtName);
             deletedMarkers = report.deletedMarkersFound;
 
-            for (const entry of report.entries) {
-              if (!entry.isDeletedMarker && !entry.attachmentFileName && !entry.isMediaOmitted) {
-                continue;
-              }
+            for (let i = 0; i < report.entries.length; i++) {
+              const entry = report.entries[i];
+              const prevEntry = i > 0 ? report.entries[i - 1] : null;
               const matchedMedia = entry.attachmentFileName
                 ? mediaMap.get(entry.attachmentFileName)
                 : undefined;
 
-              const id = `zip-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
+              const id = `zip-${Date.now()}-${i}-${Math.random().toString(36).slice(2, 6)}`;
               const content = entry.isDeletedMarker
-                ? `سجل محادثة أرشيفي (${entry.body})`
+                ? [
+                    `أثر رسالة محذوفة (${entry.body})`,
+                    prevEntry ? `السياق السابق (${prevEntry.sender}): ${prevEntry.body}` : '',
+                  ]
+                    .filter(Boolean)
+                    .join('\n')
                 : entry.body;
-              const hash = await sha256Hex(`${id}:${entry.sender}:${entry.isoTimestamp}:${content}`);
 
+              const hash = await sha256Hex(`${id}:${entry.sender}:${entry.isoTimestamp}:${content}`);
               if (matchedMedia) mediaRecovered++;
               recoveredHere++;
 
-              imported.push({
+              staged.push({
                 id,
                 chatName: report.chatName,
                 sender: entry.sender,
@@ -174,22 +326,21 @@ export const PreInstallRecoveryView: React.FC<PreInstallRecoveryViewProps> = ({
                 deletedAt: entry.isoTimestamp,
                 source: 'backup_archive',
                 isDeletedBySender: true,
-                isStarred: false,
+                isStarred: entry.isDeletedMarker,
                 sha256Hash: hash.slice(0, 16),
               });
             }
           }
 
-          // Also recover any standalone media files inside zip not referenced in txt
           for (const [mName, mData] of mediaMap.entries()) {
-            const alreadyLinked = imported.some((m) => m.mediaFileName === mName);
+            const alreadyLinked = staged.some((m) => m.mediaFileName === mName);
             if (alreadyLinked) continue;
             const isAudio = mData.mime.startsWith('audio/');
             const id = `zipm-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
             const hash = await sha256Hex(`${id}:${mName}:${mData.size}`);
             recoveredHere++;
             mediaRecovered++;
-            imported.push({
+            staged.push({
               id,
               chatName: file.name.replace(/\.zip$/i, ''),
               sender: 'أرشيف الوسائط',
@@ -215,47 +366,48 @@ export const PreInstallRecoveryView: React.FC<PreInstallRecoveryViewProps> = ({
             recoveredCount: recoveredHere,
             deletedMarkersCount: deletedMarkers,
             mediaRecoveredCount: mediaRecovered,
-            details: `تم فك ضغط الأرشيف وفحص المحادثات والوسائط المرفقة محلياً.`,
+            details: `تم فك ضغط الأرشيف واستخراج ${recoveredHere} سجلًا نصيًا ووسائط.`,
           });
-        }
-        // 2. Plain WhatsApp .txt export
-        else if (lower.endsWith('.txt')) {
+        } else if (lower.endsWith('.txt')) {
           const text = await file.text();
           const report = parseWhatsAppChatExport(text, file.name);
-          const candidateEntries = report.entries.filter(
-            (e) => e.isDeletedMarker || e.attachmentFileName || e.isMediaOmitted
-          );
-          const selected = candidateEntries.length > 0 ? candidateEntries : report.entries.slice(0, 15);
-
-          for (const entry of selected) {
-            const id = `txt-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
-            const hash = await sha256Hex(`${id}:${entry.sender}:${entry.isoTimestamp}:${entry.body}`);
-            imported.push({
+          for (let i = 0; i < report.entries.length; i++) {
+            const entry = report.entries[i];
+            const prevEntry = i > 0 ? report.entries[i - 1] : null;
+            const id = `txt-${Date.now()}-${i}-${Math.random().toString(36).slice(2, 6)}`;
+            const content = entry.isDeletedMarker
+              ? [
+                  `أثر رسالة محذوفة (${entry.body})`,
+                  prevEntry ? `السياق السابق (${prevEntry.sender}): ${prevEntry.body}` : '',
+                ]
+                  .filter(Boolean)
+                  .join('\n')
+              : entry.body;
+            const hash = await sha256Hex(`${id}:${entry.sender}:${entry.isoTimestamp}:${content}`);
+            staged.push({
               id,
               chatName: report.chatName,
               sender: entry.sender,
               type: entry.type,
-              content: entry.body,
+              content,
               mediaFileName: entry.attachmentFileName,
               sentAt: entry.isoTimestamp,
               deletedAt: entry.isoTimestamp,
               source: 'backup_archive',
-              isDeletedBySender: entry.isDeletedMarker,
-              isStarred: false,
+              isDeletedBySender: true,
+              isStarred: entry.isDeletedMarker,
               sha256Hash: hash.slice(0, 16),
             });
           }
 
           summaries.push({
             fileName: file.name,
-            recoveredCount: selected.length,
+            recoveredCount: report.entries.length,
             deletedMarkersCount: report.deletedMarkersFound,
             mediaRecoveredCount: report.mediaAttachmentsFound,
-            details: `فحص ${report.totalLinesScanned} سطراً واستخراج ${selected.length} سجل من النسخة النصية.`,
+            details: `تم فحص ${report.totalLinesScanned} سطراً واستخراج ${report.entries.length} سجل نصي.`,
           });
-        }
-        // 3. SQLite msgstore.db or .crypt14/.crypt15
-        else if (
+        } else if (
           lower.endsWith('.db') ||
           lower.endsWith('.sqlite') ||
           /\.crypt\d+$/i.test(lower)
@@ -263,10 +415,10 @@ export const PreInstallRecoveryView: React.FC<PreInstallRecoveryViewProps> = ({
           const buffer = await file.arrayBuffer();
           const result = scanMsgstoreBuffer(buffer, file.name);
 
-          for (const snippet of result.extractedSnippets.slice(0, 20)) {
+          for (const snippet of result.extractedSnippets) {
             const id = `sql-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
             const hash = await sha256Hex(`${id}:${snippet.text}`);
-            imported.push({
+            staged.push({
               id,
               chatName: 'قاعدة بيانات msgstore.db',
               sender: 'مستخرج SQLite',
@@ -283,26 +435,24 @@ export const PreInstallRecoveryView: React.FC<PreInstallRecoveryViewProps> = ({
 
           summaries.push({
             fileName: file.name,
-            recoveredCount: Math.min(result.extractedSnippets.length, 20),
+            recoveredCount: result.extractedSnippets.length,
             deletedMarkersCount: 0,
             mediaRecoveredCount: 0,
             details: result.diagnosticMessage,
           });
-        }
-        // 4. Standalone media file (Voice note .opus/.mp3/.wav/.m4a or Image .jpg/.png)
-        else if (/\.(opus|ogg|mp3|m4a|wav|aac|jpg|jpeg|png|webp)$/i.test(lower)) {
+        } else if (/\.(opus|ogg|mp3|m4a|wav|aac|jpg|jpeg|png|webp)$/i.test(lower)) {
           const dataUrl = await fileToDataUrl(file);
           const isAudio = /\.(opus|ogg|mp3|m4a|wav|aac)$/i.test(lower);
           const id = `media-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
           const hash = await sha256Hex(`${id}:${file.name}:${file.size}`);
-          imported.push({
+          staged.push({
             id,
             chatName: isAudio ? 'مجلد الصوتيات (Voice Notes)' : 'مجلد الصور (WhatsApp Images)',
             sender: isAudio ? 'ملف صوتي متبقٍ' : 'صورة متبقية بالذاكرة',
             type: isAudio ? 'audio' : 'image',
             content: isAudio
-              ? `تم استرجاع المقطع الصوتي من ذاكرة الجهاز (${file.name})`
-              : `تم استرجاع الصورة من ذاكرة الجهاز (${file.name})`,
+              ? `مقطع صوتي مسترجع من ذاكرة الجهاز (${file.name})`
+              : `صورة مسترجعة من ذاكرة الجهاز (${file.name})`,
             mediaDataUrl: dataUrl,
             mediaFileName: file.name,
             mediaSizeBytes: file.size,
@@ -320,13 +470,13 @@ export const PreInstallRecoveryView: React.FC<PreInstallRecoveryViewProps> = ({
             recoveredCount: 1,
             deletedMarkersCount: 0,
             mediaRecoveredCount: 1,
-            details: `تم تشفير الملف وحفظه في الخزنة المحلية بنجاح.`,
+            details: 'الملف جاهز للمعاينة والحفظ في الخزنة المشفرة أدناه.',
           });
         }
       }
 
-      if (imported.length > 0) {
-        await onImportRecoveredBatch(imported);
+      if (staged.length > 0) {
+        stageCandidates(staged, true);
       }
       setScanSummaries((prev) => [...summaries, ...prev]);
     } catch (err) {
@@ -336,31 +486,33 @@ export const PreInstallRecoveryView: React.FC<PreInstallRecoveryViewProps> = ({
     }
   };
 
-  const runSamplePreInstallBackup = async () => {
+  const runSampleTextRecovery = async () => {
     setIsScanning(true);
     setErrorMsg('');
     try {
       const sampleChat = [
-        '10/12/2026, 9:14 ص - عبد الله القحطاني: أرسلت لك مسودة العقد النهائية',
+        '10/12/2026, 9:14 ص - عبد الله القحطاني: أرسلت لك رقم الحوالة البنكية: SA442000000123456789',
         '10/12/2026, 9:15 ص - عبد الله القحطاني: تم حذف هذه الرسالة',
         '10/12/2026, 9:16 ص - عبد الله القحطاني: <مرفق: PTT-20261210-WA0082.opus>',
-        '10/12/2026, 9:18 ص - عبد الله القحطاني: <مرفق: IMG-20261210-WA0083.jpg>',
       ].join('\n');
 
       const report = parseWhatsAppChatExport(sampleChat, 'دردشة واتساب مع عبد الله القحطاني.txt');
       const voiceData = createVoiceNoteWavDataUrl(5, 220);
 
       const batch: RecoveredMessage[] = [];
-      for (const entry of report.entries) {
-        if (!entry.isDeletedMarker && !entry.attachmentFileName) continue;
-        const id = `sample-pre-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
+      for (let i = 0; i < report.entries.length; i++) {
+        const entry = report.entries[i];
+        const prevEntry = i > 0 ? report.entries[i - 1] : null;
+        const id = `sample-pre-${Date.now()}-${i}`;
         const isAudio = entry.type === 'audio';
-        const isImage = entry.type === 'image';
         const content = entry.isDeletedMarker
-          ? 'تم العثور على أثر رسالة محذوفة قبل التثبيت في أرشيف النسخة الاحتياطية'
-          : isAudio
-            ? 'تسجيل صوتي مستخرج من نسخة احتياطية سابقة للتثبيت (PTT-20261210-WA0082.opus)'
-            : 'صورة مستخرجة من نسخة احتياطية سابقة للتثبيت (IMG-20261210-WA0083.jpg)';
+          ? [
+              `أثر رسالة محذوفة (${entry.body})`,
+              prevEntry ? `السياق السابق (${prevEntry.sender}): ${prevEntry.body}` : '',
+            ]
+              .filter(Boolean)
+              .join('\n')
+          : entry.body;
 
         const hash = await sha256Hex(`${id}:${entry.sender}:${entry.isoTimestamp}:${content}`);
 
@@ -370,31 +522,27 @@ export const PreInstallRecoveryView: React.FC<PreInstallRecoveryViewProps> = ({
           sender: entry.sender,
           type: entry.type,
           content,
-          mediaDataUrl: isAudio
-            ? voiceData
-            : isImage
-              ? '/src/assets/images/recovered_photo_courtyard_1797256321804.jpg'
-              : undefined,
+          mediaDataUrl: isAudio ? voiceData : undefined,
           mediaFileName: entry.attachmentFileName,
-          mediaSizeBytes: isAudio ? 160_044 : isImage ? 418_900 : undefined,
+          mediaSizeBytes: isAudio ? 160_044 : undefined,
           audioDurationSec: isAudio ? 5 : undefined,
           sentAt: entry.isoTimestamp,
           deletedAt: entry.isoTimestamp,
           source: 'backup_archive',
           isDeletedBySender: true,
-          isStarred: false,
+          isStarred: entry.isDeletedMarker,
           sha256Hash: hash.slice(0, 16),
         });
       }
 
-      await onImportRecoveredBatch(batch);
+      stageCandidates(batch, true);
       setScanSummaries((prev) => [
         {
-          fileName: 'نسخة احتياطية تجريبية (قبل التثبيت).zip',
+          fileName: 'عينة استعادة نصوص ومحادثة.txt',
           recoveredCount: batch.length,
           deletedMarkersCount: report.deletedMarkersFound,
           mediaRecoveredCount: report.mediaAttachmentsFound,
-          details: 'تم استخراج الرسائل والوسائط من النسخة السابقة وحفظها مشفرة في الخزنة المحلية.',
+          details: 'تم استخراج النصوص وأثر الحذف. راجع النتائج بالأسفل واضغط «حفظ المحدد في الخزنة».',
         },
         ...prev,
       ]);
@@ -405,151 +553,283 @@ export const PreInstallRecoveryView: React.FC<PreInstallRecoveryViewProps> = ({
 
   return (
     <div className="space-y-6">
-      {/* Honest Engineering Explanation Banner */}
+      {/* Header Explanation + Practical Steps */}
       <section className="rounded-2xl border border-slate-200 bg-white p-6">
         <div className="flex items-start gap-3">
-          <div className="flex h-10 w-10 shrink-0 items-center justify-center rounded-xl bg-amber-50 text-amber-700">
-            <Info className="h-5 w-5" />
+          <div className="flex h-10 w-10 shrink-0 items-center justify-center rounded-xl bg-[#0D7A5F]/10 text-[#0D7A5F]">
+            <MessageSquarePlus className="h-5 w-5" />
           </div>
           <div>
             <h1 className="font-display text-lg font-bold text-slate-900">
-              استرجاع الرسائل المحذوفة قبل تثبيت التطبيق
+              استعادة الرسائل النصية المحذوفة والنسخ الاحتياطية
             </h1>
             <p className="mt-1.5 text-sm leading-relaxed text-slate-600">
-              تقنياً، لا يمكن لأي تطبيق على أندرويد أو الويب قراءة رسائل تم حذفها من خوادم واتساب قبل تثبيته إلا عبر{' '}
-              <strong className="font-semibold text-slate-900">مصادر الأرشيف المحلية الموجودة مسبقاً</strong>{' '}
-              على جهازك أو نسختك الاحتياطية. هذه الأداة تفحص جميع تلك المصادر محلياً 100% دون رفع أي بيانات للإنترنت:
+              إذا كانت لديك رسائل نصية مهمة حُذفت من واتساب، يمكنك استخراجها هنا بطريقتين عمليتين حقيقيتين داخل جهازك دون رفع أي حرف للإنترنت: لصق نص أو ملف تصدير المحادثة (<span className="font-mono-num" dir="ltr">.txt / .zip</span>)، أو مسح قاعدة بيانات واتساب المحلية (<span className="font-mono-num" dir="ltr">msgstore.db</span>) لاستخراج النصوص المتبقية داخل صفحات SQLite غير المفرّغة.
             </p>
           </div>
         </div>
 
-        <div className="mt-5 grid grid-cols-1 gap-4 md:grid-cols-3">
+        <div className="mt-5 grid grid-cols-1 gap-4 md:grid-cols-2">
           <div className="rounded-xl border border-slate-200 bg-slate-50/70 p-4">
-            <div className="flex items-center gap-2 font-display text-sm font-bold text-slate-900">
-              <Archive className="h-4 w-4 text-[#0D7A5F]" />
-              <span>1. أرشيف المحادثة (.zip / .txt)</span>
-            </div>
-            <p className="mt-1.5 text-xs leading-relaxed text-slate-600">
-              يفك ضغط ملفات تصدير واتساب ويستخرج الرسائل النصية والصوتيات والصور المرفقة ويربطها بالتواريخ.
+            <h2 className="font-display text-sm font-bold text-slate-900">
+              أولاً: لصق أو استيراد تصدير المحادثة (.txt / .zip)
+            </h2>
+            <p className="mt-1 text-xs leading-relaxed text-slate-600">
+              من داخل واتساب افتح المحادثة المهمة ← المزيد ← تصدير الدردشة، ثم ارفع الملف هنا أو الصق النص لاكتشاف علامات الحذف وسياقها وحفظ النصوص المهمة.
             </p>
           </div>
 
           <div className="rounded-xl border border-slate-200 bg-slate-50/70 p-4">
-            <div className="flex items-center gap-2 font-display text-sm font-bold text-slate-900">
-              <FolderSearch className="h-4 w-4 text-[#0D7A5F]" />
-              <span>2. بقايا مجلد الوسائط</span>
-            </div>
-            <p className="mt-1.5 text-xs leading-relaxed text-slate-600">
-              يستقبل ملفات الصوت (.opus / .m4a / .mp3) والصور (.jpg / .png) من مجلد WhatsApp/Media قبل ضياعها.
-            </p>
-          </div>
-
-          <div className="rounded-xl border border-slate-200 bg-slate-50/70 p-4">
-            <div className="flex items-center gap-2 font-display text-sm font-bold text-slate-900">
-              <Database className="h-4 w-4 text-[#0D7A5F]" />
-              <span>3. قاعدة msgstore.db</span>
-            </div>
-            <p className="mt-1.5 text-xs leading-relaxed text-slate-600">
-              يفحص ملفات SQLite غير المشفرة لاستخراج بقايا النصوص، ويوضح حالة ملفات .crypt14 / .crypt15 المشفرة بصدق.
+            <h2 className="font-display text-sm font-bold text-slate-900">
+              ثانياً: مسح قاعدة بيانات msgstore.db
+            </h2>
+            <p className="mt-1 text-xs leading-relaxed text-slate-600">
+              عند وجود ملف <span className="font-mono-num" dir="ltr">msgstore.db</span> (بعد فك تشفير <span className="font-mono-num" dir="ltr">.crypt14 / .crypt15</span> بمفتاحك الاحتياطي ذي 64 خانة)، يفحص التطبيق صفحات SQLite ويستخرج النصوص المتبقية.
             </p>
           </div>
         </div>
       </section>
 
-      {/* Interactive File Drop & Importer */}
-      <section className="rounded-2xl border border-slate-200 bg-white p-6">
-        <div className="flex flex-col items-center justify-center rounded-2xl border-2 border-dashed border-slate-300 bg-slate-50/60 px-6 py-10 text-center">
-          <div className="flex h-12 w-12 items-center justify-center rounded-2xl bg-[#0D7A5F]/10 text-[#0D7A5F]">
-            <Upload className="h-6 w-6" />
+      <div className="grid grid-cols-1 gap-6 lg:grid-cols-2">
+        {/* Direct Text Paste Analyzer */}
+        <form onSubmit={handleAnalyzePastedText} className="rounded-2xl border border-slate-200 bg-white p-6 space-y-4">
+          <div className="flex items-center gap-2">
+            <FileText className="h-5 w-5 text-[#0D7A5F]" />
+            <h2 className="font-display text-base font-bold text-slate-900">
+              لصق نص المحادثة مباشرة لاستعادة النصوص
+            </h2>
           </div>
-          <h2 className="mt-4 font-display text-base font-bold text-slate-900">
-            اختر ملفات النسخ الاحتياطية أو الوسائط لفحصها محلياً
-          </h2>
-          <p className="mt-1 max-w-xl text-xs leading-relaxed text-slate-500">
-            يدعم ملفات المحادثات المصدرة (.txt و .zip)، قواعد البيانات (msgstore.db / .crypt14 / .crypt15)، المقاطع الصوتية (.opus / .ogg / .mp3 / .wav)، والصور (.jpg / .png / .webp).
-          </p>
 
-          <div className="mt-5 flex flex-wrap items-center justify-center gap-3">
-            <label className="flex min-h-[46px] cursor-pointer items-center gap-2 rounded-xl bg-[#0D7A5F] px-5 py-2.5 text-xs font-semibold text-white transition-colors hover:bg-[#0A624C]">
-              <FileText className="h-4 w-4" />
-              <span>{isScanning ? 'جاري الفحص والتشفير...' : 'اختيار ملفات من الجهاز'}</span>
-              <input
-                type="file"
-                multiple
-                accept=".txt,.zip,.db,.sqlite,.crypt12,.crypt14,.crypt15,.opus,.ogg,.mp3,.m4a,.wav,.aac,.jpg,.jpeg,.png,.webp"
-                onChange={(e) => processFiles(e.target.files)}
-                disabled={isScanning}
-                className="sr-only"
-              />
+          <div>
+            <label htmlFor="pasted-chat-title" className="block text-xs font-medium text-slate-700">
+              اسم المحادثة أو المرسل
             </label>
+            <input
+              id="pasted-chat-title"
+              type="text"
+              value={pastedChatTitle}
+              onChange={(e) => setPastedChatTitle(e.target.value)}
+              className="mt-1 min-h-[42px] w-full rounded-xl border border-slate-300 px-3.5 text-sm text-slate-900 focus:border-[#0D7A5F] focus:outline-none"
+            />
+          </div>
 
+          <div>
+            <label htmlFor="pasted-chat-body" className="block text-xs font-medium text-slate-700">
+              الصق أسطر المحادثة هنا (يدعم صيغة تصدير واتساب أو النصوص المباشرة)
+            </label>
+            <textarea
+              id="pasted-chat-body"
+              rows={5}
+              value={pastedText}
+              onChange={(e) => setPastedText(e.target.value)}
+              placeholder={'14/12/2026, 9:15 ص - محمد: أرسلت لك رقم الطلب\n14/12/2026, 9:16 ص - محمد: تم حذف هذه الرسالة'}
+              className="mt-1 w-full rounded-xl border border-slate-300 px-3.5 py-2.5 text-sm text-slate-900 placeholder:text-slate-400 focus:border-[#0D7A5F] focus:outline-none"
+            />
+          </div>
+
+          <button
+            type="submit"
+            className="flex min-h-[44px] w-full items-center justify-center gap-2 rounded-xl bg-[#0D7A5F] px-5 py-2.5 text-xs font-semibold text-white hover:bg-[#0A624C]"
+          >
+            <Search className="h-4 w-4" />
+            <span>تحليل واستخراج النصوص المحذوفة</span>
+          </button>
+        </form>
+
+        {/* File Upload / msgstore.db / APK Device Scan */}
+        <section className="rounded-2xl border border-slate-200 bg-white p-6 flex flex-col justify-between">
+          <div className="flex flex-1 flex-col items-center justify-center rounded-2xl border-2 border-dashed border-slate-300 bg-slate-50/60 px-6 py-8 text-center">
+            <div className="flex h-12 w-12 items-center justify-center rounded-2xl bg-[#0D7A5F]/10 text-[#0D7A5F]">
+              <Upload className="h-6 w-6" />
+            </div>
+            <h2 className="mt-4 font-display text-base font-bold text-slate-900">
+              رفع ملفات النسخ الاحتياطية أو قاعدة البيانات
+            </h2>
+            <p className="mt-1 text-xs leading-relaxed text-slate-500">
+              يدعم ملفات <span className="font-mono-num" dir="ltr">.txt / .zip / msgstore.db / .crypt14 / .opus / .jpg</span>
+            </p>
+
+            <div className="mt-5 flex flex-wrap items-center justify-center gap-3">
+              <label className="flex min-h-[46px] cursor-pointer items-center gap-2 rounded-xl bg-slate-900 px-5 py-2.5 text-xs font-semibold text-white transition-colors hover:bg-slate-800">
+                <Database className="h-4 w-4" />
+                <span>{isScanning ? 'جاري الفحص...' : 'اختيار ملفات من الجهاز'}</span>
+                <input
+                  type="file"
+                  multiple
+                  accept=".txt,.zip,.db,.sqlite,.crypt12,.crypt14,.crypt15,.opus,.ogg,.mp3,.m4a,.wav,.aac,.jpg,.jpeg,.png,.webp"
+                  onChange={(e) => processFiles(e.target.files)}
+                  disabled={isScanning}
+                  className="sr-only"
+                />
+              </label>
+
+              <button
+                type="button"
+                onClick={runSampleTextRecovery}
+                disabled={isScanning}
+                className="flex min-h-[46px] items-center gap-2 rounded-xl border border-slate-300 bg-white px-4 py-2.5 text-xs font-semibold text-slate-800 transition-colors hover:bg-slate-50 disabled:opacity-60"
+              >
+                <FileAudio className="h-4 w-4 text-[#0D7A5F]" />
+                <span>تجربة عينة استعادة</span>
+              </button>
+
+              {isApkRuntime && (
+                <button
+                  type="button"
+                  onClick={() => void scanPhoneMediaFolders()}
+                  disabled={isScanning}
+                  className="flex min-h-[46px] items-center gap-2 rounded-xl bg-[#0D7A5F] px-4 py-2.5 text-xs font-semibold text-white transition-colors hover:bg-[#0A624C] disabled:opacity-60"
+                >
+                  <FolderSearch className="h-4 w-4" />
+                  <span>فحص مجلدات واتساب على الهاتف</span>
+                </button>
+              )}
+            </div>
+          </div>
+        </section>
+      </div>
+
+      {errorMsg && (
+        <div role="alert" className="rounded-xl border border-rose-200 bg-rose-50 px-4 py-3 text-xs text-rose-700">
+          {errorMsg}
+        </div>
+      )}
+
+      {savedNotice && (
+        <div className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-emerald-200 bg-emerald-50 px-4 py-3 text-xs font-medium text-[#0D7A5F]">
+          <span className="flex items-center gap-2">
+            <ShieldCheck className="h-4 w-4 shrink-0" />
+            <span>{savedNotice}</span>
+          </span>
+          <button
+            type="button"
+            onClick={onNavigateToFeed}
+            className="font-bold underline"
+          >
+            عرض الرسائل المحفوظة في «الرسائل المحذوفة» ←
+          </button>
+        </div>
+      )}
+
+      {/* Staged Extracted Text & Media Review Panel */}
+      {candidates.length > 0 && (
+        <section className="rounded-2xl border border-slate-200 bg-white p-6 space-y-4" data-testid="staged-recovery-list">
+          <div className="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
+            <div>
+              <h2 className="font-display text-base font-bold text-slate-900">
+                الرسائل المستخرجة للمراجعة ({candidates.length})
+              </h2>
+              <p className="text-xs text-slate-500">
+                اختر الرسائل المهمة التي تريد حفظها في خزنتك المحلية المشفرة.
+              </p>
+            </div>
+
+            <div className="flex flex-wrap items-center gap-2">
+              <button
+                type="button"
+                onClick={() => {
+                  const allChecked = selectedCount === candidates.length;
+                  const next: Record<string, boolean> = {};
+                  for (const c of candidates) next[c.id] = !allChecked;
+                  setSelectedIds(next);
+                }}
+                className="min-h-[40px] rounded-xl border border-slate-300 px-3.5 py-2 text-xs font-semibold text-slate-700 hover:bg-slate-50"
+              >
+                {selectedCount === candidates.length ? 'إلغاء تحديد الكل' : 'تحديد الكل'}
+              </button>
+              <button
+                type="button"
+                onClick={() => void handleSaveSelectedToVault()}
+                className="min-h-[40px] rounded-xl bg-[#0D7A5F] px-5 py-2 text-xs font-semibold text-white hover:bg-[#0A624C]"
+              >
+                حفظ المحدد في الخزنة ({selectedCount})
+              </button>
+            </div>
+          </div>
+
+          <div className="relative">
+            <label htmlFor="search-staged-texts" className="sr-only">
+              تصفية النصوص المستخرجة
+            </label>
+            <Search className="pointer-events-none absolute right-3.5 top-1/2 h-4 w-4 -translate-y-1/2 text-slate-400" />
+            <input
+              id="search-staged-texts"
+              type="search"
+              value={candidateSearch}
+              onChange={(e) => setCandidateSearch(e.target.value)}
+              placeholder="ابحث داخل النصوص المستخرجة..."
+              className="min-h-[42px] w-full rounded-xl border border-slate-200 bg-slate-50/70 pr-10 pl-4 text-sm text-slate-900 focus:border-[#0D7A5F] focus:bg-white focus:outline-none"
+            />
+          </div>
+
+          <div className="max-h-96 divide-y divide-slate-200 overflow-y-auto rounded-xl border border-slate-200">
+            {filteredCandidates.map((item) => {
+              const checked = Boolean(selectedIds[item.id]);
+              return (
+                <label
+                  key={item.id}
+                  className="flex cursor-pointer items-start gap-3 p-3.5 hover:bg-slate-50"
+                >
+                  <input
+                    type="checkbox"
+                    checked={checked}
+                    onChange={() =>
+                      setSelectedIds((prev) => ({ ...prev, [item.id]: !prev[item.id] }))
+                    }
+                    className="mt-1 h-4 w-4 accent-[#0D7A5F]"
+                  />
+                  <div className="min-w-0 flex-1">
+                    <div className="flex flex-wrap items-center gap-2 text-xs text-slate-500">
+                      <span className="font-bold text-slate-900">{item.sender}</span>
+                      <span aria-hidden="true">·</span>
+                      <span>{item.chatName}</span>
+                    </div>
+                    <p className="mt-1 text-sm leading-relaxed text-slate-800 whitespace-pre-wrap">
+                      {item.content}
+                    </p>
+                  </div>
+                </label>
+              );
+            })}
+          </div>
+        </section>
+      )}
+
+      {/* Scan Summaries */}
+      {scanSummaries.length > 0 && (
+        <section className="rounded-2xl border border-slate-200 bg-white p-6 space-y-3" data-testid="preinstall-scan-results">
+          <div className="flex items-center justify-between">
+            <h3 className="font-display text-sm font-bold text-slate-900">سجل عمليات الفحص</h3>
             <button
               type="button"
-              onClick={runSamplePreInstallBackup}
-              disabled={isScanning}
-              className="flex min-h-[46px] items-center gap-2 rounded-xl border border-slate-300 bg-white px-5 py-2.5 text-xs font-semibold text-slate-800 transition-colors hover:bg-slate-50 disabled:opacity-60"
+              onClick={onNavigateToFeed}
+              className="text-xs font-semibold text-[#0D7A5F] hover:underline"
             >
-              <FileAudio className="h-4 w-4 text-[#0D7A5F]" />
-              <span>تجربة فحص نسخة احتياطية تجريبية</span>
+              الانتقال إلى الرسائل المحذوفة ←
             </button>
-
-            {isApkRuntime && (
-              <button
-                type="button"
-                onClick={() => void scanPhoneMediaFolders()}
-                disabled={isScanning}
-                className="flex min-h-[46px] items-center gap-2 rounded-xl bg-slate-900 px-5 py-2.5 text-xs font-semibold text-white transition-colors hover:bg-slate-800 disabled:opacity-60"
-              >
-                <FolderSearch className="h-4 w-4" />
-                <span>فحص مجلدات واتساب على الهاتف مباشرة</span>
-              </button>
-            )}
           </div>
-        </div>
-
-        {errorMsg && (
-          <div role="alert" className="mt-4 rounded-xl border border-rose-200 bg-rose-50 px-4 py-3 text-xs text-rose-700">
-            {errorMsg}
-          </div>
-        )}
-
-        {/* Scan Results Log */}
-        {scanSummaries.length > 0 && (
-          <div className="mt-6 space-y-3" data-testid="preinstall-scan-results">
-            <div className="flex items-center justify-between">
-              <h3 className="font-display text-sm font-bold text-slate-900">نتائج الفحص الأخيرة</h3>
-              <button
-                type="button"
-                onClick={onNavigateToFeed}
-                className="text-xs font-semibold text-[#0D7A5F] hover:underline"
-              >
-                عرض الرسائل المستخرجة في السجل ←
-              </button>
-            </div>
-
-            <div className="divide-y divide-slate-200 rounded-xl border border-slate-200">
-              {scanSummaries.map((item, idx) => (
-                <div key={`${item.fileName}-${idx}`} className="flex flex-col gap-2 p-4 sm:flex-row sm:items-center sm:justify-between">
-                  <div className="flex items-start gap-2.5">
-                    <CheckCircle2 className="mt-0.5 h-4 w-4 shrink-0 text-[#0D7A5F]" />
-                    <div>
-                      <div className="font-mono-num text-xs font-semibold text-slate-900" dir="ltr">
-                        {item.fileName}
-                      </div>
-                      <p className="mt-0.5 text-xs text-slate-600">{item.details}</p>
+          <div className="divide-y divide-slate-200 rounded-xl border border-slate-200">
+            {scanSummaries.map((item, idx) => (
+              <div key={`${item.fileName}-${idx}`} className="flex flex-col gap-2 p-4 sm:flex-row sm:items-center sm:justify-between">
+                <div className="flex items-start gap-2.5">
+                  <CheckCircle2 className="mt-0.5 h-4 w-4 shrink-0 text-[#0D7A5F]" />
+                  <div>
+                    <div className="font-mono-num text-xs font-semibold text-slate-900" dir="ltr">
+                      {item.fileName}
                     </div>
-                  </div>
-                  <div className="flex shrink-0 items-center gap-3 text-xs text-slate-600 font-mono-num">
-                    <span>مسترجع: {item.recoveredCount}</span>
-                    <span aria-hidden="true">·</span>
-                    <span>وسائط: {item.mediaRecoveredCount}</span>
+                    <p className="mt-0.5 text-xs text-slate-600">{item.details}</p>
                   </div>
                 </div>
-              ))}
-            </div>
+                <div className="flex shrink-0 items-center gap-3 text-xs text-slate-600 font-mono-num">
+                  <span>مستخرج: {item.recoveredCount}</span>
+                  <span aria-hidden="true">·</span>
+                  <span>علامات حذف: {item.deletedMarkersCount}</span>
+                </div>
+              </div>
+            ))}
           </div>
-        )}
-      </section>
+        </section>
+      )}
     </div>
   );
 };

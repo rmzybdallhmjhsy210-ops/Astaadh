@@ -48,10 +48,13 @@ export interface MessageFilterOptions {
   type: 'all' | MessageType;
   sourceGroup: 'all' | 'pre_install' | 'live';
   chatName: string;
+  deletionScope?: 'deleted_only' | 'buffered_only';
 }
 
 export interface RecoveryStats {
   total: number;
+  deletedTotal: number;
+  bufferedTotal: number;
   textCount: number;
   audioCount: number;
   imageCount: number;

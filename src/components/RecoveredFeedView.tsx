@@ -12,6 +12,8 @@ import {
   Maximize2,
   ShieldCheck,
   Radio,
+  CheckCircle2,
+  Eye,
 } from 'lucide-react';
 import {
   MessageFilterOptions,
@@ -29,16 +31,18 @@ interface RecoveredFeedViewProps {
   messages: RecoveredMessage[];
   stats: RecoveryStats;
   onAddMessage: (msg: RecoveredMessage) => Promise<void>;
+  onMarkAsDeleted: (id: string) => Promise<void>;
   onToggleStar: (id: string) => Promise<void>;
   onDeleteMessage: (id: string) => Promise<void>;
-  onGoToPreInstall: () => void;
+  onLoadDemoExamples: () => Promise<void>;
+  onGoToTextRecovery: () => void;
 }
 
 const SOURCE_LABELS: Record<RecoverySource, string> = {
   live_notification: 'رصد الإشعارات الفوري',
-  backup_archive: 'أرشيف نسخة سابقة للتثبيت',
-  media_folder_scan: 'استخراج مجلد وسائط سابق',
-  sqlite_msgstore: 'قاعدة بيانات msgstore سابقة',
+  backup_archive: 'نسخة محادثة مستوردة',
+  media_folder_scan: 'مجلد وسائط الجهاز',
+  sqlite_msgstore: 'قاعدة بيانات msgstore',
   simulation: 'محاكاة رصد فوري',
 };
 
@@ -65,15 +69,18 @@ export const RecoveredFeedView: React.FC<RecoveredFeedViewProps> = ({
   messages,
   stats,
   onAddMessage,
+  onMarkAsDeleted,
   onToggleStar,
   onDeleteMessage,
-  onGoToPreInstall,
+  onLoadDemoExamples,
+  onGoToTextRecovery,
 }) => {
   const [filter, setFilter] = useState<MessageFilterOptions>({
     query: '',
     type: 'all',
     sourceGroup: 'all',
     chatName: 'all',
+    deletionScope: 'deleted_only',
   });
 
   const [showSimulator, setShowSimulator] = useState(false);
@@ -99,13 +106,20 @@ export const RecoveredFeedView: React.FC<RecoveredFeedViewProps> = ({
     [messages, filter]
   );
 
+  const scopeMessages = useMemo(() => {
+    const scope = filter.deletionScope || 'deleted_only';
+    return messages.filter((m) =>
+      scope === 'deleted_only' ? m.isDeletedBySender : !m.isDeletedBySender
+    );
+  }, [messages, filter.deletionScope]);
+
   const chatCounts = useMemo(() => {
     const map = new Map<string, number>();
-    for (const msg of messages) {
+    for (const msg of scopeMessages) {
       map.set(msg.chatName, (map.get(msg.chatName) || 0) + 1);
     }
     return Array.from(map.entries());
-  }, [messages]);
+  }, [scopeMessages]);
 
   const handleImageUpload = (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
@@ -157,7 +171,6 @@ export const RecoveredFeedView: React.FC<RecoveredFeedViewProps> = ({
       setIsRecording(true);
       setSimStatus('جاري التسجيل من الميكروفون...');
     } catch {
-      // Fallback to offline synthesized voice note if microphone is blocked in sandbox/headless browser
       const wav = createVoiceNoteWavDataUrl(4, 275);
       setSimAudioDataUrl(wav);
       setSimAudioDuration(4);
@@ -223,68 +236,112 @@ export const RecoveredFeedView: React.FC<RecoveredFeedViewProps> = ({
       sha256Hash: hash.slice(0, 16),
     });
 
+    setFilter((prev) => ({ ...prev, deletionScope: 'deleted_only' }));
     setSimStatus('تم رصد الحذف وحفظ الرسالة مشفرة في الخزنة المحلية.');
     setShowSimulator(false);
   };
 
+  const isDeletedTab = (filter.deletionScope || 'deleted_only') === 'deleted_only';
+
   return (
     <div className="space-y-6">
       {/* Compact quantitative overview strip */}
-      <section aria-label="إحصائيات السجل المسترجع" className="grid grid-cols-2 gap-3 sm:grid-cols-4">
+      <section aria-label="إحصائيات السجل" className="grid grid-cols-2 gap-3 sm:grid-cols-4">
         <div className="rounded-xl border border-slate-200 bg-white px-4 py-3.5">
-          <div className="text-xs text-slate-500">إجمالي الرسائل المسترجعة</div>
-          <div className="mt-1 font-mono-num text-2xl font-bold text-slate-900">{stats.total}</div>
+          <div className="text-xs text-slate-500">المحذوفة المسترجعة فعلياً</div>
+          <div className="mt-1 font-mono-num text-2xl font-bold text-rose-700">{stats.deletedTotal}</div>
         </div>
         <div className="rounded-xl border border-slate-200 bg-white px-4 py-3.5">
-          <div className="text-xs text-slate-500">الرسائل النصية</div>
+          <div className="text-xs text-slate-500">النصوص المحذوفة</div>
           <div className="mt-1 font-mono-num text-2xl font-bold text-slate-900">{stats.textCount}</div>
         </div>
         <div className="rounded-xl border border-slate-200 bg-white px-4 py-3.5">
-          <div className="text-xs text-slate-500">الرسائل الصوتية</div>
-          <div className="mt-1 font-mono-num text-2xl font-bold text-[#0D7A5F]">{stats.audioCount}</div>
+          <div className="text-xs text-slate-500">الصوتيات والصور المحذوفة</div>
+          <div className="mt-1 font-mono-num text-2xl font-bold text-[#0D7A5F]">
+            {stats.audioCount + stats.imageCount}
+          </div>
         </div>
         <div className="rounded-xl border border-slate-200 bg-white px-4 py-3.5">
-          <div className="text-xs text-slate-500">الصور المسترجعة</div>
-          <div className="mt-1 font-mono-num text-2xl font-bold text-slate-900">{stats.imageCount}</div>
+          <div className="text-xs text-slate-500">في الرصد الوقائي (غير محذوفة)</div>
+          <div className="mt-1 font-mono-num text-2xl font-bold text-slate-700">{stats.bufferedTotal}</div>
         </div>
       </section>
 
-      {/* Mobile Compact Chat Scroller (keeps recovered messages above the fold on mobile) */}
-      <div className="flex items-center gap-2 overflow-x-auto pb-1 lg:hidden" role="group" aria-label="تصفية المحادثات">
-        <button
-          type="button"
-          onClick={() => setFilter((prev) => ({ ...prev, chatName: 'all' }))}
-          className={`min-h-[40px] shrink-0 whitespace-nowrap rounded-xl border px-3.5 py-2 text-xs font-medium transition-colors ${
-            filter.chatName === 'all'
-              ? 'border-[#0D7A5F] bg-[#0D7A5F] text-white'
-              : 'border-slate-200 bg-white text-slate-700'
-          }`}
-        >
-          كل المحادثات ({messages.length})
-        </button>
-        {chatCounts.map(([chatName, count]) => (
+      {/* Primary Separation Toggle: Confirmed Deleted vs Buffered Non-Deleted */}
+      <div className="flex flex-col gap-3 rounded-2xl border border-slate-200 bg-white p-3 lg:flex-row lg:items-center lg:justify-between">
+        <div className="flex flex-col gap-1.5 rounded-xl bg-slate-100 p-1 sm:flex-row sm:items-center" role="tablist" aria-label="نطاق العرض">
           <button
-            key={chatName}
             type="button"
-            onClick={() => setFilter((prev) => ({ ...prev, chatName }))}
+            role="tab"
+            aria-selected={isDeletedTab}
+            onClick={() => setFilter((p) => ({ ...p, deletionScope: 'deleted_only', chatName: 'all' }))}
+            className={`min-h-[40px] w-full whitespace-nowrap rounded-lg px-4 py-2 text-xs font-semibold transition-colors sm:w-auto ${
+              isDeletedTab
+                ? 'bg-white text-rose-700 shadow-sm'
+                : 'text-slate-600 hover:text-slate-900'
+            }`}
+          >
+            الرسائل المحذوفة فقط ({stats.deletedTotal})
+          </button>
+          <button
+            type="button"
+            role="tab"
+            aria-selected={!isDeletedTab}
+            onClick={() => setFilter((p) => ({ ...p, deletionScope: 'buffered_only', chatName: 'all' }))}
+            className={`min-h-[40px] w-full whitespace-nowrap rounded-lg px-4 py-2 text-xs font-semibold transition-colors sm:w-auto ${
+              !isDeletedTab
+                ? 'bg-white text-slate-900 shadow-sm'
+                : 'text-slate-600 hover:text-slate-900'
+            }`}
+          >
+            سجل الرصد الوقائي غير المحذوف ({stats.bufferedTotal})
+          </button>
+        </div>
+
+        <p className="px-2 text-xs text-slate-500">
+          {isDeletedTab
+            ? 'يعرض هذا القسم الرسائل التي تم تأكيد حذفها فقط أو استرجاعها من النسخ الاحتياطية.'
+            : 'هذه رسائل مستلمة محمية احتياطياً؛ لا تُعد محذوفة إلا إذا حذفها المرسل.'}
+        </p>
+      </div>
+
+      {/* Mobile Compact Chat Scroller */}
+      {chatCounts.length > 0 && (
+        <div className="flex items-center gap-2 overflow-x-auto pb-1 lg:hidden" role="group" aria-label="تصفية المحادثات">
+          <button
+            type="button"
+            onClick={() => setFilter((prev) => ({ ...prev, chatName: 'all' }))}
             className={`min-h-[40px] shrink-0 whitespace-nowrap rounded-xl border px-3.5 py-2 text-xs font-medium transition-colors ${
-              filter.chatName === chatName
+              filter.chatName === 'all'
                 ? 'border-[#0D7A5F] bg-[#0D7A5F] text-white'
                 : 'border-slate-200 bg-white text-slate-700'
             }`}
           >
-            {chatName} ({count})
+            كل المحادثات ({scopeMessages.length})
           </button>
-        ))}
-      </div>
+          {chatCounts.map(([chatName, count]) => (
+            <button
+              key={chatName}
+              type="button"
+              onClick={() => setFilter((prev) => ({ ...prev, chatName }))}
+              className={`min-h-[40px] shrink-0 whitespace-nowrap rounded-xl border px-3.5 py-2 text-xs font-medium transition-colors ${
+                filter.chatName === chatName
+                  ? 'border-[#0D7A5F] bg-[#0D7A5F] text-white'
+                  : 'border-slate-200 bg-white text-slate-700'
+              }`}
+            >
+              {chatName} ({count})
+            </button>
+          ))}
+        </div>
+      )}
 
-      {/* Main 2-column workspace: Chat Threads sidebar (desktop) + Message Timeline */}
+      {/* Main 2-column workspace */}
       <div className="grid grid-cols-1 gap-6 lg:grid-cols-[270px_1fr]">
-        {/* Sidebar: Chats & Source Scope */}
         <aside className="hidden space-y-4 lg:block">
           <div className="rounded-2xl border border-slate-200 bg-white p-4">
             <div className="flex items-center justify-between">
-              <h2 className="font-display text-sm font-bold text-slate-900">المحادثات المرصودة</h2>
+              <h2 className="font-display text-sm font-bold text-slate-900">المحادثات</h2>
               <span className="font-mono-num text-xs text-slate-500">{chatCounts.length}</span>
             </div>
 
@@ -299,7 +356,7 @@ export const RecoveredFeedView: React.FC<RecoveredFeedViewProps> = ({
                 }`}
               >
                 <span>جميع المحادثات</span>
-                <span className="font-mono-num text-xs">{messages.length}</span>
+                <span className="font-mono-num text-xs">{scopeMessages.length}</span>
               </button>
 
               {chatCounts.map(([chatName, count]) => (
@@ -321,11 +378,11 @@ export const RecoveredFeedView: React.FC<RecoveredFeedViewProps> = ({
           </div>
 
           <div className="rounded-2xl border border-slate-200 bg-white p-4">
-            <h2 className="font-display text-sm font-bold text-slate-900">نطاق الاسترجاع</h2>
+            <h2 className="font-display text-sm font-bold text-slate-900">مصدر الاسترجاع</h2>
             <div className="mt-3 flex flex-col gap-1.5">
               {[
-                { id: 'all', label: 'الكل (فوري + ما قبل التثبيت)', count: stats.total },
-                { id: 'pre_install', label: 'نسخ ما قبل التثبيت فقط', count: stats.preInstallCount },
+                { id: 'all', label: 'الكل', count: stats.deletedTotal },
+                { id: 'pre_install', label: 'استخراج النسخ وقواعد البيانات', count: stats.preInstallCount },
                 { id: 'live', label: 'الرصد الفوري والمحاكاة', count: stats.liveCount },
               ].map((opt) => (
                 <button
@@ -353,12 +410,12 @@ export const RecoveredFeedView: React.FC<RecoveredFeedViewProps> = ({
 
         {/* Main Column */}
         <div className="space-y-4">
-          {/* Toolbar: Search, Type Filter & Simulator Toggle */}
+          {/* Toolbar */}
           <div className="rounded-2xl border border-slate-200 bg-white p-4">
             <div className="flex flex-col gap-3 md:flex-row md:items-center md:justify-between">
               <div className="relative flex-1">
                 <label htmlFor="search-recovered" className="sr-only">
-                  البحث في الرسائل المسترجعة
+                  البحث في الرسائل
                 </label>
                 <Search className="pointer-events-none absolute right-3.5 top-1/2 h-4 w-4 -translate-y-1/2 text-slate-400" />
                 <input
@@ -366,7 +423,7 @@ export const RecoveredFeedView: React.FC<RecoveredFeedViewProps> = ({
                   type="search"
                   value={filter.query}
                   onChange={(e) => setFilter((prev) => ({ ...prev, query: e.target.value }))}
-                  placeholder="ابحث باسم المرسل أو نص الرسالة أو اسم الملف..."
+                  placeholder="ابحث باسم المرسل أو نص الرسالة..."
                   className="min-h-[44px] w-full rounded-xl border border-slate-200 bg-slate-50/70 pr-10 pl-4 text-sm text-slate-900 placeholder:text-slate-400 focus:border-[#0D7A5F] focus:bg-white focus:outline-none focus:ring-2 focus:ring-[#0D7A5F]/15"
                 />
               </div>
@@ -407,7 +464,6 @@ export const RecoveredFeedView: React.FC<RecoveredFeedViewProps> = ({
               </div>
             </div>
 
-            {/* Live Deletion Simulation Panel */}
             {showSimulator && (
               <form
                 onSubmit={handleSimulateCapture}
@@ -514,9 +570,7 @@ export const RecoveredFeedView: React.FC<RecoveredFeedViewProps> = ({
                   </div>
                 )}
 
-                {simStatus && (
-                  <p className="text-xs font-medium text-[#0D7A5F]">{simStatus}</p>
-                )}
+                {simStatus && <p className="text-xs font-medium text-[#0D7A5F]">{simStatus}</p>}
 
                 <div className="flex items-center justify-end gap-2">
                   <button
@@ -538,32 +592,53 @@ export const RecoveredFeedView: React.FC<RecoveredFeedViewProps> = ({
             )}
           </div>
 
-          {/* Empty state or Filtered Message List */}
+          {/* Empty State or Message List */}
           {filteredMessages.length === 0 ? (
             <div className="rounded-2xl border border-slate-200 bg-white px-6 py-12 text-center">
               <p className="font-display text-base font-bold text-slate-900">
-                لا توجد رسائل مطابقة للتصفية الحالية
+                {isDeletedTab
+                  ? 'لا توجد رسائل محذوفة مرصودة في هذا القسم بعد'
+                  : 'لا توجد رسائل في سجل الرصد الوقائي بعد'}
               </p>
-              <p className="mt-1.5 text-sm text-slate-600">
-                جرّب مسح نص البحث أو استيراد نسخة احتياطية سابقة للتثبيت لاستخراج المزيد من الرسائل.
+              <p className="mx-auto mt-2 max-w-xl text-sm leading-relaxed text-slate-600">
+                {isDeletedTab
+                  ? 'عندما يحذف المرسل رسالة على واتساب (ويصل إشعار «تم حذف هذه الرسالة»)، ستظهر هنا تلقائياً ومفصولة تماماً عن الرسائل العادية غير المحذوفة. لاسترجاع رسائل نصية محذوفة مسبقاً، استخدم واجهة استعادة النصوص المحذوفة.'
+                  : 'يحتفظ التطبيق هنا بنسخة وقائية من الإشعارات الواردة، وينقلها تلقائياً إلى قسم المحذوفات فور حذفها من المرسل.'}
               </p>
-              <div className="mt-5 flex flex-wrap items-center justify-center gap-3">
+              <div className="mt-6 flex flex-wrap items-center justify-center gap-3">
                 <button
                   type="button"
-                  onClick={() =>
-                    setFilter({ query: '', type: 'all', sourceGroup: 'all', chatName: 'all' })
-                  }
-                  className="min-h-[42px] rounded-xl border border-slate-300 bg-white px-4 py-2 text-xs font-semibold text-slate-800 hover:bg-slate-50"
+                  onClick={onGoToTextRecovery}
+                  className="min-h-[44px] rounded-xl bg-[#0D7A5F] px-5 py-2.5 text-xs font-semibold text-white hover:bg-[#0A624C]"
                 >
-                  عرض جميع الرسائل
+                  استعادة الرسائل النصية المحذوفة الآن
                 </button>
-                <button
-                  type="button"
-                  onClick={onGoToPreInstall}
-                  className="min-h-[42px] rounded-xl bg-[#0D7A5F] px-4 py-2 text-xs font-semibold text-white hover:bg-[#0A624C]"
-                >
-                  الانتقال إلى استرجاع ما قبل التثبيت
-                </button>
+                {messages.length === 0 && (
+                  <button
+                    type="button"
+                    onClick={() => void onLoadDemoExamples()}
+                    className="min-h-[44px] rounded-xl border border-slate-300 bg-white px-4 py-2.5 text-xs font-semibold text-slate-700 hover:bg-slate-50"
+                  >
+                    تحميل أمثلة توضيحية للمعاينة
+                  </button>
+                )}
+                {messages.length > 0 && (
+                  <button
+                    type="button"
+                    onClick={() =>
+                      setFilter((prev) => ({
+                        ...prev,
+                        query: '',
+                        type: 'all',
+                        sourceGroup: 'all',
+                        chatName: 'all',
+                      }))
+                    }
+                    className="min-h-[44px] rounded-xl border border-slate-300 bg-white px-4 py-2.5 text-xs font-semibold text-slate-800 hover:bg-slate-50"
+                  >
+                    مسح التصفية
+                  </button>
+                )}
               </div>
             </div>
           ) : (
@@ -581,10 +656,13 @@ export const RecoveredFeedView: React.FC<RecoveredFeedViewProps> = ({
                         )}
                       </div>
 
-                      {/* Clean zero-pill metadata line */}
                       <div className="mt-1 flex flex-wrap items-center gap-x-2 gap-y-0.5 text-xs text-slate-500">
-                        <span className="font-medium text-rose-700">
-                          {msg.isDeletedBySender ? 'محذوفة من المرسل' : 'مؤرشفة'}
+                        <span
+                          className={`font-semibold ${
+                            msg.isDeletedBySender ? 'text-rose-700' : 'text-[#0D7A5F]'
+                          }`}
+                        >
+                          {msg.isDeletedBySender ? 'محذوفة من المرسل' : 'مرصودة وقائياً (غير محذوفة)'}
                         </span>
                         <span aria-hidden="true">·</span>
                         <span>{TYPE_LABELS[msg.type]}</span>
@@ -596,6 +674,18 @@ export const RecoveredFeedView: React.FC<RecoveredFeedViewProps> = ({
                     </div>
 
                     <div className="flex shrink-0 items-center gap-1">
+                      {!msg.isDeletedBySender && (
+                        <button
+                          type="button"
+                          onClick={() => void onMarkAsDeleted(msg.id)}
+                          aria-label={`نقل رسالة ${msg.sender} إلى المحذوفات`}
+                          title="نقل إلى الرسائل المحذوفة"
+                          className="flex min-h-[38px] items-center gap-1 rounded-xl border border-slate-200 px-2.5 text-[11px] font-semibold text-slate-700 hover:bg-rose-50 hover:text-rose-700"
+                        >
+                          <CheckCircle2 className="h-3.5 w-3.5" />
+                          <span>نقل للمحذوفات</span>
+                        </button>
+                      )}
                       <button
                         type="button"
                         onClick={() => onToggleStar(msg.id)}
@@ -623,10 +713,10 @@ export const RecoveredFeedView: React.FC<RecoveredFeedViewProps> = ({
                     </div>
                   </div>
 
-                  {/* Body Content */}
-                  <p className="mt-3 text-[15px] leading-relaxed text-slate-800">{msg.content}</p>
+                  <p className="mt-3 text-[15px] leading-relaxed text-slate-800 whitespace-pre-wrap">
+                    {msg.content}
+                  </p>
 
-                  {/* Audio Attachment */}
                   {msg.type === 'audio' && (
                     <AudioNotePlayer
                       src={msg.mediaDataUrl}
@@ -636,7 +726,6 @@ export const RecoveredFeedView: React.FC<RecoveredFeedViewProps> = ({
                     />
                   )}
 
-                  {/* Image Attachment */}
                   {msg.type === 'image' && (
                     <div className="mt-3">
                       <div className="relative max-w-md overflow-hidden rounded-xl border border-slate-200 bg-slate-100">
@@ -685,10 +774,13 @@ export const RecoveredFeedView: React.FC<RecoveredFeedViewProps> = ({
                     </div>
                   )}
 
-                  {/* Subtle Integrity Footnote */}
                   <div className="mt-3 flex items-center justify-between gap-2 text-[11px] text-slate-400">
                     <span className="flex items-center gap-1">
-                      <ShieldCheck className="h-3.5 w-3.5 text-[#0D7A5F]" />
+                      {msg.isDeletedBySender ? (
+                        <ShieldCheck className="h-3.5 w-3.5 text-[#0D7A5F]" />
+                      ) : (
+                        <Eye className="h-3.5 w-3.5 text-slate-400" />
+                      )}
                       <span>مشفرة AES-256-GCM</span>
                     </span>
                     <span className="font-mono-num" dir="ltr">

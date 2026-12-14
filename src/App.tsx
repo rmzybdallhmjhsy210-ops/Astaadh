@@ -113,14 +113,59 @@ export default function App() {
     try {
       const perms = await getNativePermissionState();
       setNativePerms(perms);
-      const captured = await syncNativeCapturedMessages();
-      if (captured.length > 0) {
-        await handleImportRecoveredBatch(captured);
+      const { newMessages, deletionEvents } = await syncNativeCapturedMessages();
+
+      if (newMessages.length === 0 && deletionEvents.length === 0) {
+        return;
+      }
+
+      let next = [...messages];
+      let changed = false;
+
+      // 1. Apply incoming messages (or promote an already-buffered message if same id arrived as deleted)
+      for (const incoming of newMessages) {
+        const idx = next.findIndex((m) => m.id === incoming.id);
+        if (idx === -1) {
+          next = [incoming, ...next];
+          changed = true;
+        } else if (incoming.isDeletedBySender && !next[idx].isDeletedBySender) {
+          next[idx] = {
+            ...next[idx],
+            isDeletedBySender: true,
+            deletedAt: incoming.deletedAt,
+          };
+          changed = true;
+        }
+      }
+
+      // 2. Process explicit deletion events against already-synced buffered messages
+      for (const ev of deletionEvents) {
+        let matchIdx = ev.id ? next.findIndex((m) => m.id === ev.id) : -1;
+        if (matchIdx === -1 && (ev.sender || ev.chatName)) {
+          matchIdx = next.findIndex(
+            (m) =>
+              !m.isDeletedBySender &&
+              ((ev.sender && (m.sender === ev.sender || m.chatName === ev.sender)) ||
+                (ev.chatName && (m.chatName === ev.chatName || m.sender === ev.chatName)))
+          );
+        }
+        if (matchIdx !== -1 && !next[matchIdx].isDeletedBySender) {
+          next[matchIdx] = {
+            ...next[matchIdx],
+            isDeletedBySender: true,
+            deletedAt: ev.deletedAt,
+          };
+          changed = true;
+        }
+      }
+
+      if (changed) {
+        await persistUpdatedMessages(next);
       }
     } finally {
       setSyncingNative(false);
     }
-  }, [isApkRuntime, isLocked, meta, handleImportRecoveredBatch]);
+  }, [isApkRuntime, isLocked, meta, messages, persistUpdatedMessages]);
 
   useEffect(() => {
     if (!isApkRuntime || isLocked || !meta) return;
@@ -133,6 +178,19 @@ export default function App() {
     document.addEventListener('visibilitychange', onVis);
     return () => document.removeEventListener('visibilitychange', onVis);
   }, [isApkRuntime, isLocked, meta, syncFromAndroidApk]);
+
+  const handleMarkAsDeleted = async (id: string) => {
+    const nowIso = new Date().toISOString();
+    const updated = messages.map((m) =>
+      m.id === id ? { ...m, isDeletedBySender: true, deletedAt: nowIso } : m
+    );
+    await persistUpdatedMessages(updated);
+  };
+
+  const handleLoadDemoExamples = async () => {
+    const seed = await buildSeedMessages();
+    await handleImportRecoveredBatch(seed);
+  };
 
   const handleToggleStar = async (id: string) => {
     const updated = messages.map((m) =>
@@ -181,11 +239,11 @@ export default function App() {
   };
 
   const handleResetVault = async () => {
-    const freshSeed = await buildSeedMessages();
-    const res = await configureVaultPin(freshSeed, null);
+    const emptyVault: RecoveredMessage[] = [];
+    const res = await configureVaultPin(emptyVault, null);
     setMeta(res.meta);
     setEncryptedByteSize(res.encryptedByteSize);
-    setMessages(freshSeed);
+    setMessages(emptyVault);
     setActivePassphrase(getDefaultPassphrase());
   };
 
@@ -211,8 +269,8 @@ export default function App() {
     mobileLabel: string;
     Icon: React.ComponentType<{ className?: string }>;
   }> = [
-    { id: 'feed', label: 'السجل المسترجع', mobileLabel: 'السجل', Icon: MessageSquareText },
-    { id: 'preinstall', label: 'ما قبل التثبيت', mobileLabel: 'قبل التثبيت', Icon: ArchiveRestore },
+    { id: 'feed', label: 'الرسائل المحذوفة', mobileLabel: 'المحذوفة', Icon: MessageSquareText },
+    { id: 'preinstall', label: 'استعادة النصوص', mobileLabel: 'استعادة النصوص', Icon: ArchiveRestore },
     { id: 'vault', label: 'الخزنة المشفرة', mobileLabel: 'الخزنة', Icon: Shield },
     { id: 'apk', label: 'تحويل إلى APK', mobileLabel: 'APK', Icon: Smartphone },
   ];
@@ -282,7 +340,7 @@ export default function App() {
               className="flex min-h-[38px] items-center gap-1.5 whitespace-nowrap rounded-xl bg-slate-900 px-4 py-2 text-xs font-semibold text-white transition-colors hover:bg-slate-800"
             >
               <FolderArchive className="h-3.5 w-3.5" />
-              <span>فحص نسخة سابقة</span>
+              <span>استعادة نصوص</span>
             </button>
           </div>
         </div>
@@ -343,9 +401,11 @@ export default function App() {
             messages={messages}
             stats={stats}
             onAddMessage={handleAddMessage}
+            onMarkAsDeleted={handleMarkAsDeleted}
             onToggleStar={handleToggleStar}
             onDeleteMessage={handleDeleteMessage}
-            onGoToPreInstall={() => setActiveTab('preinstall')}
+            onLoadDemoExamples={handleLoadDemoExamples}
+            onGoToTextRecovery={() => setActiveTab('preinstall')}
           />
         )}
 

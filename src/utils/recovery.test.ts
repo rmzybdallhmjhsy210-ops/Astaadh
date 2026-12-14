@@ -74,14 +74,20 @@ test('scanMsgstoreBuffer identifies .crypt14 encrypted files and unencrypted SQL
   assert.equal(cryptRes.format, 'whatsapp_crypt14_15');
   assert.equal(cryptRes.extractedSnippets.length, 0);
 
-  const fakeSqlite = 'SQLite format 3\0\0\0\0رسالة مسترجعة من قاعدة البيانات المحلية\0\0PTT-20261214-WA0011.opus\0';
+  const fakeSqlite =
+    'SQLite format 3\0CREATE TABLE messages (id INTEGER)\0com.whatsapp\0رسالة نصية مهمة مسترجعة من القاعدة\0\0PTT-20261214-WA0011.opus\0';
   const sqliteBytes = new TextEncoder().encode(fakeSqlite).buffer;
   const sqlRes = scanMsgstoreBuffer(sqliteBytes, 'msgstore.db');
   assert.equal(sqlRes.format, 'sqlite3_unencrypted');
   assert.ok(sqlRes.extractedSnippets.length >= 2);
+  assert.equal(sqlRes.extractedSnippets[0].isArabic, true);
+  assert.equal(
+    sqlRes.extractedSnippets.some((s) => s.text.includes('CREATE TABLE') || s.text === 'com.whatsapp'),
+    false
+  );
 });
 
-test('filterMessages and computeRecoveryStats filter by type, source, and search query accurately', () => {
+test('filterMessages and computeRecoveryStats separate confirmed deleted messages from buffered non-deleted ones', () => {
   const sample: RecoveredMessage[] = [
     {
       id: '1',
@@ -109,18 +115,53 @@ test('filterMessages and computeRecoveryStats filter by type, source, and search
       isStarred: true,
       sha256Hash: 'abc2',
     },
+    {
+      id: '3',
+      chatName: 'فهد',
+      sender: 'فهد',
+      type: 'text',
+      content: 'رسالة مستلمة عادية لم تُحذف',
+      sentAt: '2026-12-14T09:00:00Z',
+      deletedAt: '2026-12-14T09:00:00Z',
+      source: 'live_notification',
+      isDeletedBySender: false,
+      isStarred: false,
+      sha256Hash: 'abc3',
+    },
   ];
 
   const stats = computeRecoveryStats(sample);
-  assert.equal(stats.total, 2);
+  assert.equal(stats.total, 3);
+  assert.equal(stats.deletedTotal, 2);
+  assert.equal(stats.bufferedTotal, 1);
   assert.equal(stats.preInstallCount, 1);
   assert.equal(stats.liveCount, 1);
+
+  const defaultDeletedOnly = filterMessages(sample, {
+    query: '',
+    type: 'all',
+    sourceGroup: 'all',
+    chatName: 'all',
+  });
+  assert.equal(defaultDeletedOnly.length, 2);
+  assert.equal(defaultDeletedOnly.some((m) => m.id === '3'), false);
+
+  const onlyBuffered = filterMessages(sample, {
+    query: '',
+    type: 'all',
+    sourceGroup: 'all',
+    chatName: 'all',
+    deletionScope: 'buffered_only',
+  });
+  assert.equal(onlyBuffered.length, 1);
+  assert.equal(onlyBuffered[0].id, '3');
 
   const onlyPreInstallAudio = filterMessages(sample, {
     query: 'صوتي',
     type: 'audio',
     sourceGroup: 'pre_install',
     chatName: 'سارة',
+    deletionScope: 'deleted_only',
   });
   assert.equal(onlyPreInstallAudio.length, 1);
   assert.equal(onlyPreInstallAudio[0].id, '2');

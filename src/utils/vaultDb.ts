@@ -197,9 +197,9 @@ export async function initializeAndLoadVault(
   const existingBlob = await idbGet<StoredEncryptedBlob>(db, STORE_RECORDS, RECORDS_KEY);
 
   if (!existingBlob) {
-    const seed = await buildSeedMessages();
+    const emptyInitial: RecoveredMessage[] = [];
     const activePass = getDefaultPassphrase();
-    const encrypted = await encryptPayload(seed, activePass, meta.saltBase64);
+    const encrypted = await encryptPayload(emptyInitial, activePass, meta.saltBase64);
     const blob: StoredEncryptedBlob = {
       ...encrypted,
       updatedAt: new Date().toISOString(),
@@ -209,7 +209,7 @@ export async function initializeAndLoadVault(
     return {
       status: 'unlocked',
       meta,
-      messages: seed,
+      messages: emptyInitial,
       encryptedByteSize: blob.byteSize,
     };
   }

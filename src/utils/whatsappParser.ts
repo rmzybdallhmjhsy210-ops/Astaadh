@@ -220,8 +220,11 @@ export function filterMessages(
   options: MessageFilterOptions
 ): RecoveredMessage[] {
   const q = options.query.trim().toLowerCase();
+  const scope = options.deletionScope || 'deleted_only';
 
   return messages.filter((msg) => {
+    if (scope === 'deleted_only' && !msg.isDeletedBySender) return false;
+    if (scope === 'buffered_only' && msg.isDeletedBySender) return false;
     if (options.type !== 'all' && msg.type !== options.type) return false;
     if (options.sourceGroup === 'pre_install' && !isPreInstallSource(msg.source)) return false;
     if (options.sourceGroup === 'live' && isPreInstallSource(msg.source)) return false;
@@ -236,6 +239,8 @@ export function filterMessages(
 }
 
 export function computeRecoveryStats(messages: RecoveredMessage[]): RecoveryStats {
+  let deletedTotal = 0;
+  let bufferedTotal = 0;
   let textCount = 0;
   let audioCount = 0;
   let imageCount = 0;
@@ -244,16 +249,23 @@ export function computeRecoveryStats(messages: RecoveredMessage[]): RecoveryStat
   const chatSet = new Set<string>();
 
   for (const msg of messages) {
-    if (msg.type === 'text') textCount++;
-    if (msg.type === 'audio') audioCount++;
-    if (msg.type === 'image') imageCount++;
-    if (isPreInstallSource(msg.source)) preInstallCount++;
-    else liveCount++;
-    chatSet.add(msg.chatName);
+    if (msg.isDeletedBySender) {
+      deletedTotal++;
+      if (msg.type === 'text') textCount++;
+      if (msg.type === 'audio') audioCount++;
+      if (msg.type === 'image') imageCount++;
+      if (isPreInstallSource(msg.source)) preInstallCount++;
+      else liveCount++;
+      chatSet.add(msg.chatName);
+    } else {
+      bufferedTotal++;
+    }
   }
 
   return {
     total: messages.length,
+    deletedTotal,
+    bufferedTotal,
     textCount,
     audioCount,
     imageCount,

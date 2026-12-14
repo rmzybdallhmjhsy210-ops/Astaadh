@@ -1,8 +1,9 @@
 import { RecoveredMessage } from '../types/recovery';
 import { sha256Hex } from './cryptoVault';
 
-interface NativeRawItem {
+export interface NativeRawItem {
   id?: string;
+  notificationKey?: string;
   chatName?: string;
   sender?: string;
   type?: 'text' | 'audio' | 'image';
@@ -12,6 +13,8 @@ interface NativeRawItem {
   mediaSizeBytes?: number;
   sentAt?: number;
   deletedAt?: number;
+  isDeletedBySender?: boolean;
+  deletionEvent?: boolean;
   source?: 'live_notification' | 'media_folder_scan';
 }
 
@@ -82,50 +85,84 @@ export async function requestAndroidStorageAccess(): Promise<boolean> {
   return Boolean(res.granted);
 }
 
-async function normalizeNativeItems(items: NativeRawItem[]): Promise<RecoveredMessage[]> {
-  const normalized: RecoveredMessage[] = [];
-  for (const raw of items) {
-    const id = raw.id || `apk-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
-    const sender = raw.sender || 'جهة اتصال واتساب';
-    const chatName = raw.chatName || sender;
-    const content = raw.content || '';
-    const sentIso = raw.sentAt ? new Date(raw.sentAt).toISOString() : new Date().toISOString();
-    const deletedIso = raw.deletedAt
-      ? new Date(raw.deletedAt).toISOString()
-      : new Date().toISOString();
-    const hash = await sha256Hex(`${id}:${sender}:${sentIso}:${content}`);
-
-    normalized.push({
-      id,
-      chatName,
-      sender,
-      type: raw.type || 'text',
-      content,
-      mediaDataUrl: raw.mediaDataUrl,
-      mediaFileName: raw.mediaFileName,
-      mediaSizeBytes: raw.mediaSizeBytes,
-      audioDurationSec: raw.type === 'audio' ? 4 : undefined,
-      sentAt: sentIso,
-      deletedAt: deletedIso,
-      source: raw.source || 'live_notification',
-      isDeletedBySender: true,
-      isStarred: false,
-      sha256Hash: hash.slice(0, 16),
-    });
-  }
-  return normalized;
+export interface NormalizedSyncBatch {
+  newMessages: RecoveredMessage[];
+  deletionEvents: Array<{
+    id: string;
+    sender: string;
+    chatName: string;
+    deletedAt: string;
+    fallbackContent: string;
+  }>;
 }
 
-export async function syncNativeCapturedMessages(): Promise<RecoveredMessage[]> {
+async function toRecoveredMessage(raw: NativeRawItem, defaultDeletedFlag: boolean): Promise<RecoveredMessage> {
+  const id = raw.id || `apk-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
+  const sender = raw.sender || 'جهة اتصال واتساب';
+  const chatName = raw.chatName || sender;
+  const content = raw.content || '';
+  const sentIso = raw.sentAt ? new Date(raw.sentAt).toISOString() : new Date().toISOString();
+  const deletedIso = raw.deletedAt
+    ? new Date(raw.deletedAt).toISOString()
+    : new Date().toISOString();
+  const hash = await sha256Hex(`${id}:${sender}:${sentIso}:${content}`);
+
+  return {
+    id,
+    chatName,
+    sender,
+    type: raw.type || 'text',
+    content,
+    mediaDataUrl: raw.mediaDataUrl,
+    mediaFileName: raw.mediaFileName,
+    mediaSizeBytes: raw.mediaSizeBytes,
+    audioDurationSec: raw.type === 'audio' ? 4 : undefined,
+    sentAt: sentIso,
+    deletedAt: deletedIso,
+    source: raw.source || 'live_notification',
+    isDeletedBySender: typeof raw.isDeletedBySender === 'boolean' ? raw.isDeletedBySender : defaultDeletedFlag,
+    isStarred: false,
+    sha256Hash: hash.slice(0, 16),
+  };
+}
+
+export async function syncNativeCapturedMessages(): Promise<NormalizedSyncBatch> {
   const plugin = getPlugin();
-  if (!plugin) return [];
+  if (!plugin) return { newMessages: [], deletionEvents: [] };
   const res = await plugin.syncCapturedMessages();
-  return normalizeNativeItems(res.items || []);
+  const items = res.items || [];
+
+  const newMessages: RecoveredMessage[] = [];
+  const deletionEvents: NormalizedSyncBatch['deletionEvents'] = [];
+
+  for (const raw of items) {
+    if (raw.deletionEvent) {
+      deletionEvents.push({
+        id: raw.id || '',
+        sender: raw.sender || '',
+        chatName: raw.chatName || raw.sender || '',
+        deletedAt: raw.deletedAt ? new Date(raw.deletedAt).toISOString() : new Date().toISOString(),
+        fallbackContent: raw.content || '',
+      });
+      // Also attach as recovered message in case original wasn't buffered previously
+      if (raw.content && !raw.content.startsWith('تم رصد حذف رسالة')) {
+        newMessages.push(await toRecoveredMessage(raw, true));
+      }
+    } else {
+      newMessages.push(await toRecoveredMessage(raw, false));
+    }
+  }
+
+  return { newMessages, deletionEvents };
 }
 
 export async function scanAndroidPreInstallMedia(): Promise<RecoveredMessage[]> {
   const plugin = getPlugin();
   if (!plugin) return [];
   const res = await plugin.scanPreInstallWhatsAppMedia();
-  return normalizeNativeItems(res.items || []);
+  const out: RecoveredMessage[] = [];
+  for (const raw of res.items || []) {
+    out.push(await toRecoveredMessage(raw, true));
+  }
+  return out;
 }
