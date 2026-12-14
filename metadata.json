@@ -1,0 +1,6 @@
+{
+  "name": "أثر — استرجاع رسائل الواتساب المحذوفة",
+  "description": "تطبيق متكامل لاسترجاع رسائل الواتساب المحذوفة النصية والصوتية والصور، وتحليل النسخ الاحتياطية السابقة للتثبيت، وحفظها في قاعدة بيانات محلية مشفرة، مع جاهزية التحويل إلى تطبيق أندرويد APK عبر GitHub Actions.",
+  "requestFramePermissions": ["microphone"],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

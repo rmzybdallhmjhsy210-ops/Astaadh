@@ -1,0 +1,57 @@
+name: Build Android APK (Athar Recovery)
+
+on:
+  push:
+    branches: [ main, master ]
+  workflow_dispatch:
+
+jobs:
+  build-apk:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: 'npm'
+
+      - name: Setup Java 17 (Required for Android Gradle)
+        uses: actions/setup-java@v4
+        with:
+          distribution: 'temurin'
+          java-version: '17'
+
+      - name: Install dependencies & build web bundle
+        run: |
+          npm ci
+          npm run build
+
+      - name: Install Capacitor CLI & Android platform
+        run: |
+          npm install @capacitor/core @capacitor/cli @capacitor/android --no-save
+          npx cap add android
+          npx cap sync android
+
+      - name: Inject Native Notification & Media Recovery Service
+        run: |
+          PKG_DIR="android/app/src/main/java/com/athar/whatsapprecovery"
+          mkdir -p "$PKG_DIR"
+          cp android-native/NotificationRecoveryService.kt "$PKG_DIR/"
+          cp android-native/WhatsAppRecoveryPlugin.kt "$PKG_DIR/"
+
+      - name: Build Debug APK with Gradle
+        run: |
+          cd android
+          chmod +x gradlew
+          ./gradlew assembleDebug
+
+      - name: Upload APK Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: athar-whatsapp-recovery-debug-apk
+          path: android/app/build/outputs/apk/debug/app-debug.apk
+          retention-days: 30

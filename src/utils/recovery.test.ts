@@ -1,0 +1,127 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import {
+  computeRecoveryStats,
+  filterMessages,
+  parseWhatsAppChatExport,
+} from './whatsappParser';
+import {
+  decryptPayload,
+  encryptPayload,
+  generateSaltBase64,
+} from './cryptoVault';
+import { scanMsgstoreBuffer } from './sqliteScanner';
+import { RecoveredMessage } from '../types/recovery';
+
+test('parseWhatsAppChatExport detects Arabic deleted markers, audio, and image attachments', () => {
+  const sample = [
+    '\u200e14/12/2026, 9:15 ص - خالد: مرحباً، كيف الحال؟',
+    '14/12/2026, 9:16 ص - خالد: تم حذف هذه الرسالة',
+    '14/12/2026, 9:17 ص - خالد: <مرفق: PTT-20261214-WA0001.opus>',
+    '14/12/2026, 9:18 ص - سارة: <attached: IMG-20261214-WA0002.jpg>',
+  ].join('\n');
+
+  const report = parseWhatsAppChatExport(sample, 'دردشة واتساب مع خالد.txt');
+  assert.equal(report.chatName, 'خالد');
+  assert.equal(report.entries.length, 4);
+  assert.equal(report.deletedMarkersFound, 1);
+  assert.equal(report.mediaAttachmentsFound, 2);
+  assert.equal(report.entries[1].isDeletedMarker, true);
+  assert.equal(report.entries[2].type, 'audio');
+  assert.equal(report.entries[2].attachmentFileName, 'PTT-20261214-WA0001.opus');
+  assert.equal(report.entries[3].type, 'image');
+  assert.equal(report.entries[3].attachmentFileName, 'IMG-20261214-WA0002.jpg');
+});
+
+test('parseWhatsAppChatExport handles iOS bracket format and multi-line messages', () => {
+  const sample = [
+    '[12/14/26, 8:30:15 PM] Omar: First line of deleted note',
+    'Second line continuation',
+    '[12/14/26, 8:31:00 PM] Omar: This message was deleted',
+  ].join('\n');
+
+  const report = parseWhatsAppChatExport(sample, 'WhatsApp Chat with Omar.txt');
+  assert.equal(report.chatName, 'Omar');
+  assert.equal(report.entries.length, 2);
+  assert.match(report.entries[0].body, /Second line continuation/);
+  assert.equal(report.entries[1].isDeletedMarker, true);
+});
+
+test('encryptPayload and decryptPayload round-trip via AES-256-GCM and reject wrong PIN', async () => {
+  const salt = generateSaltBase64();
+  const payload = [{ id: 'm1', content: 'رسالة سرية مسترجعة' }];
+
+  const encrypted = await encryptPayload(payload, '2026', salt);
+  assert.ok(encrypted.ivBase64.length > 0);
+  assert.ok(encrypted.ciphertextBase64.length > 0);
+
+  const decrypted = await decryptPayload<typeof payload>(
+    encrypted.ivBase64,
+    encrypted.ciphertextBase64,
+    '2026',
+    salt
+  );
+  assert.deepEqual(decrypted, payload);
+
+  await assert.rejects(() =>
+    decryptPayload(encrypted.ivBase64, encrypted.ciphertextBase64, '9999', salt)
+  );
+});
+
+test('scanMsgstoreBuffer identifies .crypt14 encrypted files and unencrypted SQLite3 text', () => {
+  const cryptBuf = new Uint8Array([1, 2, 3, 4]).buffer;
+  const cryptRes = scanMsgstoreBuffer(cryptBuf, 'msgstore.db.crypt14');
+  assert.equal(cryptRes.format, 'whatsapp_crypt14_15');
+  assert.equal(cryptRes.extractedSnippets.length, 0);
+
+  const fakeSqlite = 'SQLite format 3\0\0\0\0رسالة مسترجعة من قاعدة البيانات المحلية\0\0PTT-20261214-WA0011.opus\0';
+  const sqliteBytes = new TextEncoder().encode(fakeSqlite).buffer;
+  const sqlRes = scanMsgstoreBuffer(sqliteBytes, 'msgstore.db');
+  assert.equal(sqlRes.format, 'sqlite3_unencrypted');
+  assert.ok(sqlRes.extractedSnippets.length >= 2);
+});
+
+test('filterMessages and computeRecoveryStats filter by type, source, and search query accurately', () => {
+  const sample: RecoveredMessage[] = [
+    {
+      id: '1',
+      chatName: 'خالد',
+      sender: 'خالد',
+      type: 'text',
+      content: 'موعد الاجتماع الساعة 4',
+      sentAt: '2026-12-14T08:00:00Z',
+      deletedAt: '2026-12-14T08:05:00Z',
+      source: 'live_notification',
+      isDeletedBySender: true,
+      isStarred: false,
+      sha256Hash: 'abc1',
+    },
+    {
+      id: '2',
+      chatName: 'سارة',
+      sender: 'سارة',
+      type: 'audio',
+      content: 'ملف صوتي قديم',
+      sentAt: '2026-12-10T08:00:00Z',
+      deletedAt: '2026-12-10T08:05:00Z',
+      source: 'backup_archive',
+      isDeletedBySender: true,
+      isStarred: true,
+      sha256Hash: 'abc2',
+    },
+  ];
+
+  const stats = computeRecoveryStats(sample);
+  assert.equal(stats.total, 2);
+  assert.equal(stats.preInstallCount, 1);
+  assert.equal(stats.liveCount, 1);
+
+  const onlyPreInstallAudio = filterMessages(sample, {
+    query: 'صوتي',
+    type: 'audio',
+    sourceGroup: 'pre_install',
+    chatName: 'سارة',
+  });
+  assert.equal(onlyPreInstallAudio.length, 1);
+  assert.equal(onlyPreInstallAudio[0].id, '2');
+});
