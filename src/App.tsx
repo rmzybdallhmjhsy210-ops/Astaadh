@@ -26,6 +26,13 @@ import {
   markVaultBackupTimestamp,
   saveMessagesToVault,
 } from './utils/vaultDb';
+import {
+  getNativePermissionState,
+  isNativeAndroidRuntime,
+  openAndroidNotificationSettings,
+  requestAndroidStorageAccess,
+  syncNativeCapturedMessages,
+} from './utils/nativeBridge';
 import { computeRecoveryStats } from './utils/whatsappParser';
 
 type ActiveTab = 'feed' | 'preinstall' | 'vault' | 'apk';
@@ -39,6 +46,12 @@ export default function App() {
   const [meta, setMeta] = useState<VaultSecurityMeta | null>(null);
   const [encryptedByteSize, setEncryptedByteSize] = useState(0);
   const [iconError, setIconError] = useState(false);
+  const [isApkRuntime] = useState(() => isNativeAndroidRuntime());
+  const [nativePerms, setNativePerms] = useState({
+    notificationAccess: false,
+    storageAccess: false,
+  });
+  const [syncingNative, setSyncingNative] = useState(false);
 
   const loadVault = useCallback(async (pass?: string) => {
     setLoading(true);
@@ -83,9 +96,43 @@ export default function App() {
     await persistUpdatedMessages([msg, ...messages]);
   };
 
-  const handleImportRecoveredBatch = async (newBatch: RecoveredMessage[]) => {
-    await persistUpdatedMessages([...newBatch, ...messages]);
-  };
+  const handleImportRecoveredBatch = useCallback(
+    async (newBatch: RecoveredMessage[]) => {
+      if (!meta || newBatch.length === 0) return;
+      const existingIds = new Set(messages.map((m) => m.id));
+      const unique = newBatch.filter((m) => !existingIds.has(m.id));
+      if (unique.length === 0) return;
+      await persistUpdatedMessages([...unique, ...messages]);
+    },
+    [meta, messages, persistUpdatedMessages]
+  );
+
+  const syncFromAndroidApk = useCallback(async () => {
+    if (!isApkRuntime || isLocked || !meta) return;
+    setSyncingNative(true);
+    try {
+      const perms = await getNativePermissionState();
+      setNativePerms(perms);
+      const captured = await syncNativeCapturedMessages();
+      if (captured.length > 0) {
+        await handleImportRecoveredBatch(captured);
+      }
+    } finally {
+      setSyncingNative(false);
+    }
+  }, [isApkRuntime, isLocked, meta, handleImportRecoveredBatch]);
+
+  useEffect(() => {
+    if (!isApkRuntime || isLocked || !meta) return;
+    void syncFromAndroidApk();
+    const onVis = () => {
+      if (document.visibilityState === 'visible') {
+        void syncFromAndroidApk();
+      }
+    };
+    document.addEventListener('visibilitychange', onVis);
+    return () => document.removeEventListener('visibilitychange', onVis);
+  }, [isApkRuntime, isLocked, meta, syncFromAndroidApk]);
 
   const handleToggleStar = async (id: string) => {
     const updated = messages.map((m) =>
@@ -243,6 +290,54 @@ export default function App() {
 
       {/* Main Content Container */}
       <main id="top" className="mx-auto max-w-7xl px-4 py-6 sm:px-6 sm:py-8">
+        {isApkRuntime && (
+          <section
+            aria-label="حالة خدمة أندرويد"
+            className="mb-6 flex flex-col gap-3 rounded-2xl border border-slate-200 bg-white p-4 sm:flex-row sm:items-center sm:justify-between"
+          >
+            <div className="space-y-0.5">
+              <h2 className="font-display text-sm font-bold text-slate-900">
+                وضع تطبيق الأندرويد النشط
+              </h2>
+              <p className="text-xs text-slate-600">
+                الإشعارات: {nativePerms.notificationAccess ? 'مفعّلة' : 'غير مفعّلة'} · الوسائط:{' '}
+                {nativePerms.storageAccess ? 'مفعّلة' : 'غير مفعّلة'}
+              </p>
+            </div>
+            <div className="flex flex-wrap items-center gap-2">
+              {!nativePerms.notificationAccess && (
+                <button
+                  type="button"
+                  onClick={() => void openAndroidNotificationSettings()}
+                  className="min-h-[40px] rounded-xl bg-amber-600 px-3.5 py-2 text-xs font-semibold text-white hover:bg-amber-700"
+                >
+                  تفعيل رصد الإشعارات
+                </button>
+              )}
+              {!nativePerms.storageAccess && (
+                <button
+                  type="button"
+                  onClick={async () => {
+                    const ok = await requestAndroidStorageAccess();
+                    setNativePerms((p) => ({ ...p, storageAccess: ok }));
+                  }}
+                  className="min-h-[40px] rounded-xl border border-slate-300 bg-white px-3.5 py-2 text-xs font-semibold text-slate-800"
+                >
+                  منح صلاحية الوسائط
+                </button>
+              )}
+              <button
+                type="button"
+                disabled={syncingNative}
+                onClick={() => void syncFromAndroidApk()}
+                className="min-h-[40px] rounded-xl bg-[#0D7A5F] px-4 py-2 text-xs font-semibold text-white hover:bg-[#0A624C] disabled:opacity-60"
+              >
+                {syncingNative ? 'جاري المزامنة...' : 'مزامنة المرصود الآن'}
+              </button>
+            </div>
+          </section>
+        )}
+
         {activeTab === 'feed' && (
           <RecoveredFeedView
             messages={messages}

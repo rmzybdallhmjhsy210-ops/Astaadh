@@ -1,7 +1,8 @@
-<!-- Add inside <application> in android/app/src/main/AndroidManifest.xml -->
-<uses-permission android:name="android.permission.READ_EXTERNAL_STORAGE" />
+<!-- Injected automatically by .github/workflows/build-apk.yml into AndroidManifest.xml -->
+<uses-permission android:name="android.permission.READ_EXTERNAL_STORAGE" android:maxSdkVersion="32" />
 <uses-permission android:name="android.permission.READ_MEDIA_IMAGES" />
 <uses-permission android:name="android.permission.READ_MEDIA_AUDIO" />
+<uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
 <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
 
 <service

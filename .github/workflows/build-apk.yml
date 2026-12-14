@@ -17,7 +17,6 @@ jobs:
         uses: actions/setup-node@v4
         with:
           node-version: '22'
-          cache: 'npm'
 
       - name: Setup Java 17 (Required for Android Gradle)
         uses: actions/setup-java@v4
@@ -27,12 +26,12 @@ jobs:
 
       - name: Install dependencies & build web bundle
         run: |
-          npm ci
+          npm install --no-audit --no-fund
           npm run build
 
       - name: Install Capacitor CLI & Android platform
         run: |
-          npm install @capacitor/core @capacitor/cli @capacitor/android --no-save
+          npm install @capacitor/core@^6.2.0 @capacitor/cli@^6.2.0 @capacitor/android@^6.2.0 --no-save --no-audit --no-fund
           npx cap add android
           npx cap sync android
 
@@ -40,14 +39,42 @@ jobs:
         run: |
           PKG_DIR="android/app/src/main/java/com/athar/whatsapprecovery"
           mkdir -p "$PKG_DIR"
-          cp android-native/NotificationRecoveryService.kt "$PKG_DIR/"
-          cp android-native/WhatsAppRecoveryPlugin.kt "$PKG_DIR/"
+          cp android-native/NotificationRecoveryService.java "$PKG_DIR/"
+          cp android-native/WhatsAppRecoveryPlugin.java "$PKG_DIR/"
+          cp android-native/MainActivity.java "$PKG_DIR/"
+          node -e '
+            const fs = require("fs");
+            const manifestPath = "android/app/src/main/AndroidManifest.xml";
+            let xml = fs.readFileSync(manifestPath, "utf8");
+            const perms = `
+    <uses-permission android:name="android.permission.READ_EXTERNAL_STORAGE" android:maxSdkVersion="32" />
+    <uses-permission android:name="android.permission.READ_MEDIA_IMAGES" />
+    <uses-permission android:name="android.permission.READ_MEDIA_AUDIO" />
+    <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />`;
+            if (!xml.includes("BIND_NOTIFICATION_LISTENER_SERVICE")) {
+              xml = xml.replace("<application", perms + "\n    <application");
+              xml = xml.replace("<application", "<application android:requestLegacyExternalStorage=\"true\"");
+              const serviceBlock = `
+        <service
+            android:name="com.athar.whatsapprecovery.NotificationRecoveryService"
+            android:label="أثر — مستمع استرجاع رسائل الواتساب"
+            android:permission="android.permission.BIND_NOTIFICATION_LISTENER_SERVICE"
+            android:exported="true">
+            <intent-filter>
+                <action android:name="android.service.notification.NotificationListenerService" />
+            </intent-filter>
+        </service>`;
+              xml = xml.replace("</application>", serviceBlock + "\n    </application>");
+              fs.writeFileSync(manifestPath, xml, "utf8");
+            }
+          '
 
       - name: Build Debug APK with Gradle
         run: |
           cd android
           chmod +x gradlew
-          ./gradlew assembleDebug
+          ./gradlew assembleDebug --no-daemon
 
       - name: Upload APK Artifact
         uses: actions/upload-artifact@v4

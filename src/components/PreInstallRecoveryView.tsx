@@ -14,6 +14,11 @@ import { RecoveredMessage } from '../types/recovery';
 import { createVoiceNoteWavDataUrl } from '../utils/audioSynth';
 import { sha256Hex } from '../utils/cryptoVault';
 import { scanMsgstoreBuffer } from '../utils/sqliteScanner';
+import {
+  isNativeAndroidRuntime,
+  requestAndroidStorageAccess,
+  scanAndroidPreInstallMedia,
+} from '../utils/nativeBridge';
 import { parseWhatsAppChatExport } from '../utils/whatsappParser';
 
 interface PreInstallRecoveryViewProps {
@@ -56,6 +61,40 @@ export const PreInstallRecoveryView: React.FC<PreInstallRecoveryViewProps> = ({
   const [isScanning, setIsScanning] = useState(false);
   const [scanSummaries, setScanSummaries] = useState<ScanLogSummary[]>([]);
   const [errorMsg, setErrorMsg] = useState('');
+  const isApkRuntime = isNativeAndroidRuntime();
+
+  const scanPhoneMediaFolders = async () => {
+    setIsScanning(true);
+    setErrorMsg('');
+    try {
+      const granted = await requestAndroidStorageAccess();
+      if (!granted) {
+        setErrorMsg('يرجى الموافقة على صلاحية الوصول للملفات والوسائط لفحص مجلدات واتساب على الهاتف.');
+        return;
+      }
+      const recovered = await scanAndroidPreInstallMedia();
+      if (recovered.length > 0) {
+        await onImportRecoveredBatch(recovered);
+      }
+      setScanSummaries((prev) => [
+        {
+          fileName: 'ذاكرة الهاتف: WhatsApp/Media',
+          recoveredCount: recovered.length,
+          deletedMarkersCount: 0,
+          mediaRecoveredCount: recovered.length,
+          details:
+            recovered.length > 0
+              ? `تم فحص مجلدات الواتساب على الهاتف واسترجاع ${recovered.length} ملفاً صوتياً وصورة.`
+              : 'لم يتم العثور على ملفات وسائط متبقية في مجلد WhatsApp/Media.',
+        },
+        ...prev,
+      ]);
+    } catch (err) {
+      setErrorMsg(err instanceof Error ? err.message : 'تعذر فحص مجلدات الهاتف.');
+    } finally {
+      setIsScanning(false);
+    }
+  };
 
   const processFiles = async (files: FileList | null) => {
     if (!files || files.length === 0) return;
@@ -453,6 +492,18 @@ export const PreInstallRecoveryView: React.FC<PreInstallRecoveryViewProps> = ({
               <FileAudio className="h-4 w-4 text-[#0D7A5F]" />
               <span>تجربة فحص نسخة احتياطية تجريبية</span>
             </button>
+
+            {isApkRuntime && (
+              <button
+                type="button"
+                onClick={() => void scanPhoneMediaFolders()}
+                disabled={isScanning}
+                className="flex min-h-[46px] items-center gap-2 rounded-xl bg-slate-900 px-5 py-2.5 text-xs font-semibold text-white transition-colors hover:bg-slate-800 disabled:opacity-60"
+              >
+                <FolderSearch className="h-4 w-4" />
+                <span>فحص مجلدات واتساب على الهاتف مباشرة</span>
+              </button>
+            )}
           </div>
         </div>
 

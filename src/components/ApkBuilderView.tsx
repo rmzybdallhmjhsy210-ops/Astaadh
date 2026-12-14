@@ -52,7 +52,7 @@ export const ApkBuilderView: React.FC = () => {
               تحويل التطبيق إلى ملف APK حقيقي للأندرويد عبر GitHub
             </h1>
             <p className="mt-1.5 max-w-3xl text-sm leading-relaxed text-slate-600">
-              تم تضمين ملفات Capacitor وسير عمل GitHub Actions وكود خدمة رصد الإشعارات الأصلي (Kotlin) داخل المستودع بالفعل. بمجرد رفع المشروع إلى GitHub، يقوم GitHub ببناء ملف <span className="font-mono-num font-semibold" dir="ltr">app-debug.apk</span> تلقائياً دون الحاجة لتثبيت Android Studio على جهازك.
+              تم تضمين ملفات Capacitor وسير عمل GitHub Actions وكود خدمة رصد الإشعارات الأصلي (Java) داخل المستودع بالفعل. بمجرد رفع المشروع إلى GitHub، يقوم GitHub ببناء ملف <span className="font-mono-num font-semibold" dir="ltr">app-debug.apk</span> تلقائياً دون الحاجة لتثبيت Android Studio على جهازك.
             </p>
           </div>
           <div className="flex shrink-0 items-center gap-2 rounded-xl border border-slate-200 bg-slate-50 px-4 py-3">
@@ -120,11 +120,11 @@ export const ApkBuilderView: React.FC = () => {
             ))}
           </div>
 
-          <div className="flex items-center gap-2">
+          <div className="flex shrink-0 items-center gap-2">
             <button
               type="button"
               onClick={handleCopy}
-              className="flex min-h-[38px] items-center gap-1.5 rounded-lg border border-slate-300 bg-white px-3 py-1.5 text-xs font-semibold text-slate-800 hover:bg-slate-50"
+              className="flex min-h-[38px] shrink-0 items-center gap-1.5 whitespace-nowrap rounded-lg border border-slate-300 bg-white px-3 py-1.5 text-xs font-semibold text-slate-800 hover:bg-slate-50"
             >
               {copiedId === activeFile.id ? (
                 <>
@@ -141,7 +141,7 @@ export const ApkBuilderView: React.FC = () => {
             <button
               type="button"
               onClick={() => handleDownloadFile(activeFile)}
-              className="flex min-h-[38px] items-center gap-1.5 rounded-lg bg-slate-900 px-3.5 py-1.5 text-xs font-semibold text-white hover:bg-slate-800"
+              className="flex min-h-[38px] shrink-0 items-center gap-1.5 whitespace-nowrap rounded-lg bg-slate-900 px-3.5 py-1.5 text-xs font-semibold text-white hover:bg-slate-800"
             >
               <Download className="h-3.5 w-3.5" />
               <span>تحميل الملف</span>
