@@ -26,12 +26,12 @@ jobs:
 
       - name: Install dependencies & build web bundle
         run: |
-          npm install --no-audit --no-fund
+          npm install --legacy-peer-deps --no-audit --no-fund
           npm run build
 
       - name: Install Capacitor CLI & Android platform
         run: |
-          npm install @capacitor/core@^6.2.0 @capacitor/cli@^6.2.0 @capacitor/android@^6.2.0 --no-save --no-audit --no-fund
+          npm install @capacitor/core@^6.2.0 @capacitor/cli@^6.2.0 @capacitor/android@^6.2.0 --no-save --legacy-peer-deps --no-audit --no-fund
           npx cap add android
           npx cap sync android
 
