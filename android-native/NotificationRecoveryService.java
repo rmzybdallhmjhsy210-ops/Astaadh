@@ -1,13 +1,24 @@
 package com.athar.whatsapprecovery;
 
+import android.Manifest;
 import android.app.Notification;
+import android.app.NotificationChannel;
+import android.app.NotificationManager;
+import android.app.PendingIntent;
+import android.content.ComponentName;
 import android.content.Intent;
+import android.content.pm.PackageManager;
+import android.content.pm.ServiceInfo;
+import android.database.ContentObserver;
+import android.database.Cursor;
+import android.net.Uri;
 import android.os.Build;
 import android.os.Bundle;
 import android.os.FileObserver;
 import android.os.Handler;
 import android.os.Looper;
 import android.os.Parcelable;
+import android.provider.Telephony;
 import android.service.notification.NotificationListenerService;
 import android.service.notification.StatusBarNotification;
 import android.util.Log;
@@ -23,8 +34,10 @@ import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Comparator;
+import java.util.HashMap;
 import java.util.HashSet;
 import java.util.List;
+import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
@@ -33,32 +46,130 @@ public class NotificationRecoveryService extends NotificationListenerService {
 
     private static final String TAG = "AtharRecovery";
     public static final Object QUEUE_LOCK = new Object();
+    public static volatile boolean isServiceRunning = false;
+
     private static final String QUEUE_FILE_NAME = "captured_queue.json";
     private static final String BUFFER_FILE_NAME = "recent_buffer.json";
-    private static final int MAX_BUFFER_SIZE = 300;
+    private static final String SMS_SNAPSHOT_FILE = "sms_snapshot.json";
+    private static final String GUARD_CHANNEL_ID = "athar_guard_channel";
+    private static final int GUARD_NOTIFICATION_ID = 1001;
+    private static final int MAX_BUFFER_SIZE = 400;
 
     private final List<FileObserver> observers = new ArrayList<>();
     private final Set<String> seenFingerprints = new HashSet<>();
     private final ExecutorService executor = Executors.newSingleThreadExecutor();
     private final Handler mainHandler = new Handler(Looper.getMainLooper());
+    private ContentObserver smsObserver;
+
+    @Override
+    public void onCreate() {
+        super.onCreate();
+        promoteToForegroundKeepAlive();
+    }
+
+    @Override
+    public int onStartCommand(Intent intent, int flags, int startId) {
+        promoteToForegroundKeepAlive();
+        return START_STICKY;
+    }
 
     @Override
     public void onListenerConnected() {
         super.onListenerConnected();
-        Log.i(TAG, "WhatsApp NotificationListener connected");
+        isServiceRunning = true;
+        Log.i(TAG, "Athar NotificationListener connected");
+        promoteToForegroundKeepAlive();
         startWhatsAppMediaObservers();
+        registerSmsWatchdog();
+    }
+
+    @Override
+    public void onListenerDisconnected() {
+        isServiceRunning = false;
+        Log.w(TAG, "Athar NotificationListener disconnected — requesting rebind");
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
+            try {
+                requestRebind(new ComponentName(this, NotificationRecoveryService.class));
+            } catch (Exception e) {
+                Log.w(TAG, "requestRebind failed", e);
+            }
+        }
+        super.onListenerDisconnected();
+    }
+
+    private void promoteToForegroundKeepAlive() {
+        try {
+            NotificationManager nm = (NotificationManager) getSystemService(NOTIFICATION_SERVICE);
+            if (nm != null && Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                NotificationChannel ch = new NotificationChannel(
+                        GUARD_CHANNEL_ID,
+                        "حماية أثر للرسائل المحذوفة",
+                        NotificationManager.IMPORTANCE_LOW
+                );
+                ch.setDescription("يحافظ على استمرار رصد إشعارات واتساب والرسائل النصية SMS دون إيقاف من النظام.");
+                ch.setShowBadge(false);
+                nm.createNotificationChannel(ch);
+            }
+
+            Intent launchIntent = new Intent(this, MainActivity.class);
+            int piFlags = Build.VERSION.SDK_INT >= Build.VERSION_CODES.M
+                    ? PendingIntent.FLAG_UPDATE_CURRENT | PendingIntent.FLAG_IMMUTABLE
+                    : PendingIntent.FLAG_UPDATE_CURRENT;
+            PendingIntent pi = PendingIntent.getActivity(this, 0, launchIntent, piFlags);
+
+            Notification.Builder builder = Build.VERSION.SDK_INT >= Build.VERSION_CODES.O
+                    ? new Notification.Builder(this, GUARD_CHANNEL_ID)
+                    : new Notification.Builder(this);
+
+            Notification notif = builder
+                    .setContentTitle("أثر نشط لحفظ الرسائل")
+                    .setContentText("مراقبة إشعارات واتساب ورسائل SMS قيد التشغيل")
+                    .setSmallIcon(android.R.drawable.ic_dialog_info)
+                    .setOngoing(true)
+                    .setContentIntent(pi)
+                    .build();
+
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                startForeground(GUARD_NOTIFICATION_ID, notif, ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC);
+            } else {
+                startForeground(GUARD_NOTIFICATION_ID, notif);
+            }
+        } catch (Exception e) {
+            Log.w(TAG, "Foreground keepalive notice skipped: " + e.getMessage());
+        }
+    }
+
+    private boolean isSmsPackage(String pkg) {
+        if (pkg == null) return false;
+        if ("com.google.android.apps.messaging".equals(pkg)
+                || "com.samsung.android.messaging".equals(pkg)
+                || "com.android.mms".equals(pkg)
+                || "com.miui.mms".equals(pkg)
+                || "com.oneplus.mms".equals(pkg)
+                || "com.sonyericsson.conversations".equals(pkg)
+                || "com.htc.sense.mms".equals(pkg)
+                || "com.motorola.messaging".equals(pkg)) {
+            return true;
+        }
+        try {
+            String defaultSms = Telephony.Sms.getDefaultSmsPackage(this);
+            return pkg.equals(defaultSms);
+        } catch (Exception ignored) {
+            return false;
+        }
     }
 
     @Override
     public void onNotificationPosted(StatusBarNotification sbn) {
         if (sbn == null) return;
         String pkg = sbn.getPackageName();
-        if (!"com.whatsapp".equals(pkg) && !"com.whatsapp.w4b".equals(pkg)) return;
+        boolean isWhatsApp = "com.whatsapp".equals(pkg) || "com.whatsapp.w4b".equals(pkg);
+        boolean isSmsApp = isSmsPackage(pkg);
+        if (!isWhatsApp && !isSmsApp) return;
 
         Notification notification = sbn.getNotification();
         if (notification == null || notification.extras == null) return;
 
-        // Ignore group summary shell notifications
         if ((notification.flags & Notification.FLAG_GROUP_SUMMARY) != 0) {
             return;
         }
@@ -66,44 +177,48 @@ public class NotificationRecoveryService extends NotificationListenerService {
         Bundle extras = notification.extras;
         String notifKey = sbn.getKey() != null ? sbn.getKey() : "";
         long postTime = sbn.getPostTime();
-        String fallbackTitle = extras.getCharSequence(Notification.EXTRA_TITLE) != null
-                ? extras.getCharSequence(Notification.EXTRA_TITLE).toString().trim()
+        String rawTitle = extras.getCharSequence(Notification.EXTRA_TITLE) != null
+                ? extras.getCharSequence(Notification.EXTRA_TITLE).toString()
                 : "";
+        String fallbackTitle = normalizeSender(rawTitle);
 
         List<CapturedEntry> entries = extractEntries(extras, fallbackTitle, postTime);
         if (entries.isEmpty()) return;
 
+        String channel = isSmsApp ? "sms" : "whatsapp";
+
         for (CapturedEntry entry : entries) {
             if (isSummaryLine(entry.text)) continue;
 
-            if (isDeletedMarker(entry.text)) {
-                handleDeletionDetected(notifKey, entry.sender, postTime);
-                scheduleRecentMediaCapture(entry.sender);
+            String cleanSender = normalizeSender(entry.sender);
+            if (isWhatsApp && isDeletedMarker(entry.text)) {
+                handleDeletionDetected(notifKey, cleanSender, fallbackTitle, postTime);
+                scheduleRecentMediaCapture(cleanSender);
                 continue;
             }
 
-            // Deduplicate rapid repeated notification updates for identical message
-            String fingerprint = entry.sender + "::" + entry.text + "::" + (entry.timeMs / 4000L);
+            String fingerprint = channel + "::" + cleanSender + "::" + entry.text + "::" + (entry.timeMs / 4000L);
             if (seenFingerprints.contains(fingerprint)) {
                 continue;
             }
             seenFingerprints.add(fingerprint);
-            if (seenFingerprints.size() > 600) {
+            if (seenFingerprints.size() > 800) {
                 seenFingerprints.clear();
             }
 
-            String msgType = classifyMessageType(entry.text);
-            if ("audio".equals(msgType) || "image".equals(msgType)) {
-                scheduleRecentMediaCapture(entry.sender);
+            String msgType = isSmsApp ? "text" : classifyMessageType(entry.text);
+            if (isWhatsApp && ("audio".equals(msgType) || "image".equals(msgType))) {
+                scheduleRecentMediaCapture(cleanSender);
             }
 
-            String itemId = "buf-" + entry.timeMs + "-" + Math.abs(fingerprint.hashCode());
+            String itemId = (isSmsApp ? "smsn-" : "buf-") + entry.timeMs + "-" + Math.abs(fingerprint.hashCode());
             try {
                 JSONObject record = new JSONObject();
                 record.put("id", itemId);
+                record.put("channel", channel);
                 record.put("notificationKey", notifKey);
-                record.put("chatName", fallbackTitle.isEmpty() ? entry.sender : fallbackTitle);
-                record.put("sender", entry.sender);
+                record.put("chatName", fallbackTitle.isEmpty() ? cleanSender : fallbackTitle);
+                record.put("sender", cleanSender.isEmpty() ? (isSmsApp ? "رسالة SMS" : "جهة اتصال واتساب") : cleanSender);
                 record.put("type", msgType);
                 record.put("content", entry.text);
                 record.put("sentAt", entry.timeMs);
@@ -121,26 +236,24 @@ public class NotificationRecoveryService extends NotificationListenerService {
         sendBroadcast(new Intent("com.athar.whatsapprecovery.MESSAGE_CAPTURED"));
     }
 
-    private void handleDeletionDetected(String notifKey, String senderName, long deletedAtMs) {
+    private void handleDeletionDetected(String notifKey, String senderName, String chatTitle, long deletedAtMs) {
         synchronized (QUEUE_LOCK) {
             try {
                 JSONArray buffer = readJsonArray(new File(getFilesDir(), BUFFER_FILE_NAME));
                 JSONObject matched = null;
 
-                // 1. Prefer matching the latest buffered message with identical notificationKey or sender
                 for (int i = buffer.length() - 1; i >= 0; i--) {
                     JSONObject candidate = buffer.optJSONObject(i);
                     if (candidate == null) continue;
-                    boolean alreadyDeleted = candidate.optBoolean("isDeletedBySender", false);
-                    if (alreadyDeleted) continue;
+                    if (candidate.optBoolean("isDeletedBySender", false)) continue;
 
                     String cKey = candidate.optString("notificationKey", "");
-                    String cSender = candidate.optString("sender", "");
-                    String cChat = candidate.optString("chatName", "");
+                    String cSender = normalizeSender(candidate.optString("sender", ""));
+                    String cChat = normalizeSender(candidate.optString("chatName", ""));
 
                     boolean keyMatches = !notifKey.isEmpty() && notifKey.equals(cKey);
-                    boolean senderMatches = !senderName.isEmpty()
-                            && (senderName.equals(cSender) || senderName.equals(cChat));
+                    boolean senderMatches = (!senderName.isEmpty() && (senderName.equals(cSender) || senderName.equals(cChat)))
+                            || (!chatTitle.isEmpty() && (chatTitle.equals(cChat) || chatTitle.equals(cSender)));
 
                     if (keyMatches || senderMatches) {
                         matched = candidate;
@@ -153,21 +266,21 @@ public class NotificationRecoveryService extends NotificationListenerService {
                 writeJsonArray(new File(getFilesDir(), BUFFER_FILE_NAME), buffer);
 
                 if (matched != null) {
-                    // Emit deletion promotion event so UI/Vault updates existing buffered record OR inserts recovered one
                     JSONObject recovered = new JSONObject(matched.toString());
                     recovered.put("isDeletedBySender", true);
                     recovered.put("deletedAt", deletedAtMs);
                     recovered.put("deletionEvent", true);
                     appendToQueue(recovered);
                 } else {
-                    // Fallback: emit explicit deletion event for sender in case message was buffered earlier in UI
+                    String displaySender = !senderName.isEmpty() ? senderName : (!chatTitle.isEmpty() ? chatTitle : "جهة اتصال واتساب");
                     JSONObject fallbackEvent = new JSONObject();
-                    fallbackEvent.put("id", "del-" + deletedAtMs + "-" + Math.abs(senderName.hashCode()));
+                    fallbackEvent.put("id", "del-" + deletedAtMs + "-" + Math.abs(displaySender.hashCode()));
+                    fallbackEvent.put("channel", "whatsapp");
                     fallbackEvent.put("notificationKey", notifKey);
-                    fallbackEvent.put("chatName", senderName);
-                    fallbackEvent.put("sender", senderName);
+                    fallbackEvent.put("chatName", displaySender);
+                    fallbackEvent.put("sender", displaySender);
                     fallbackEvent.put("type", "text");
-                    fallbackEvent.put("content", "تم رصد حذف رسالة من المرسل قبل فتح السجل");
+                    fallbackEvent.put("content", "تم رصد حذف رسالة من المرسل («تم حذف هذه الرسالة»). قد تكون الرسالة وصلت قبل تشغيل الخدمة أو داخل محادثة مفتوحة.");
                     fallbackEvent.put("sentAt", deletedAtMs);
                     fallbackEvent.put("deletedAt", deletedAtMs);
                     fallbackEvent.put("isDeletedBySender", true);
@@ -177,6 +290,104 @@ public class NotificationRecoveryService extends NotificationListenerService {
                 }
             } catch (Exception e) {
                 Log.e(TAG, "Error handling deletion event", e);
+            }
+        }
+    }
+
+    private void registerSmsWatchdog() {
+        try {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M
+                    && checkSelfPermission(Manifest.permission.READ_SMS) != PackageManager.PERMISSION_GRANTED) {
+                return;
+            }
+            if (smsObserver != null) {
+                getContentResolver().unregisterContentObserver(smsObserver);
+            }
+            smsObserver = new ContentObserver(mainHandler) {
+                @Override
+                public void onChange(boolean selfChange) {
+                    super.onChange(selfChange);
+                    executor.execute(() -> syncSmsSnapshotAndDetectDeletions());
+                }
+            };
+            getContentResolver().registerContentObserver(Telephony.Sms.CONTENT_URI, true, smsObserver);
+            executor.execute(this::syncSmsSnapshotAndDetectDeletions);
+        } catch (Exception e) {
+            Log.w(TAG, "Could not register SMS observer: " + e.getMessage());
+        }
+    }
+
+    private void syncSmsSnapshotAndDetectDeletions() {
+        synchronized (QUEUE_LOCK) {
+            try {
+                File snapFile = new File(getFilesDir(), SMS_SNAPSHOT_FILE);
+                JSONObject previousSnap = readJsonObject(snapFile);
+                Map<String, JSONObject> currentMap = new HashMap<>();
+
+                String[] projection = new String[]{"_id", "address", "body", "date", "type"};
+                try (Cursor cursor = getContentResolver().query(
+                        Telephony.Sms.CONTENT_URI, projection, null, null, "date DESC LIMIT 250")) {
+                    if (cursor != null) {
+                        int idCol = cursor.getColumnIndexOrThrow("_id");
+                        int addrCol = cursor.getColumnIndexOrThrow("address");
+                        int bodyCol = cursor.getColumnIndexOrThrow("body");
+                        int dateCol = cursor.getColumnIndexOrThrow("date");
+                        int typeCol = cursor.getColumnIndexOrThrow("type");
+
+                        while (cursor.moveToNext()) {
+                            String smsId = cursor.getString(idCol);
+                            String addr = cursor.getString(addrCol);
+                            String body = cursor.getString(bodyCol);
+                            long dateMs = cursor.getLong(dateCol);
+                            int type = cursor.getInt(typeCol);
+                            if (smsId == null || body == null) continue;
+
+                            JSONObject item = new JSONObject();
+                            item.put("smsId", smsId);
+                            item.put("address", addr != null ? addr : "SMS");
+                            item.put("body", body);
+                            item.put("date", dateMs);
+                            item.put("smsType", type);
+                            currentMap.put(smsId, item);
+                        }
+                    }
+                }
+
+                // Compare against previous snapshot to detect deleted SMS
+                JSONArray oldKeys = previousSnap.names();
+                if (oldKeys != null) {
+                    long now = System.currentTimeMillis();
+                    for (int i = 0; i < oldKeys.length(); i++) {
+                        String oldId = oldKeys.optString(i, "");
+                        if (!oldId.isEmpty() && !currentMap.containsKey(oldId)) {
+                            JSONObject lost = previousSnap.optJSONObject(oldId);
+                            if (lost != null) {
+                                JSONObject rec = new JSONObject();
+                                rec.put("id", "smsdel-" + oldId);
+                                rec.put("channel", "sms");
+                                rec.put("chatName", lost.optString("address", "SMS"));
+                                rec.put("sender", lost.optString("address", "SMS"));
+                                rec.put("phoneNumber", lost.optString("address", ""));
+                                rec.put("type", "text");
+                                rec.put("content", lost.optString("body", ""));
+                                rec.put("sentAt", lost.optLong("date", now));
+                                rec.put("deletedAt", now);
+                                rec.put("isDeletedBySender", true);
+                                rec.put("deletionEvent", true);
+                                rec.put("source", "sms_inbox");
+                                appendToQueue(rec);
+                            }
+                        }
+                    }
+                }
+
+                JSONObject nextSnap = new JSONObject();
+                for (Map.Entry<String, JSONObject> entry : currentMap.entrySet()) {
+                    nextSnap.put(entry.getKey(), entry.getValue());
+                }
+                writeJsonObject(snapFile, nextSnap);
+            } catch (Exception e) {
+                Log.w(TAG, "SMS snapshot sync error: " + e.getMessage());
             }
         }
     }
@@ -196,7 +407,6 @@ public class NotificationRecoveryService extends NotificationListenerService {
     private List<CapturedEntry> extractEntries(Bundle extras, String fallbackTitle, long postTime) {
         List<CapturedEntry> list = new ArrayList<>();
 
-        // 1. Android 7+ MessagingStyle bundles (gives individual messages in multi-message notifications)
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
             Parcelable[] msgParcels = extras.getParcelableArray(Notification.EXTRA_MESSAGES);
             if (msgParcels != null && msgParcels.length > 0) {
@@ -207,10 +417,8 @@ public class NotificationRecoveryService extends NotificationListenerService {
                         CharSequence snd = b.getCharSequence("sender");
                         long t = b.getLong("time", postTime);
                         if (txt != null) {
-                            String s = snd != null && snd.length() > 0 ? snd.toString().trim() : fallbackTitle;
-                            if (!s.isEmpty()) {
-                                list.add(new CapturedEntry(s, txt.toString().trim(), t));
-                            }
+                            String s = snd != null && snd.length() > 0 ? normalizeSender(snd.toString()) : fallbackTitle;
+                            list.add(new CapturedEntry(s, stripBidi(txt.toString()), t));
                         }
                     }
                 }
@@ -218,35 +426,33 @@ public class NotificationRecoveryService extends NotificationListenerService {
             }
         }
 
-        // 2. InboxStyle text lines
         CharSequence[] textLines = extras.getCharSequenceArray(Notification.EXTRA_TEXT_LINES);
         if (textLines != null && textLines.length > 0) {
             for (CharSequence line : textLines) {
                 if (line == null) continue;
-                String raw = line.toString().trim();
+                String raw = stripBidi(line.toString());
                 int colonIdx = raw.indexOf(':');
                 if (colonIdx > 0 && colonIdx < 40) {
-                    String s = raw.substring(0, colonIdx).trim();
+                    String s = normalizeSender(raw.substring(0, colonIdx));
                     String msg = raw.substring(colonIdx + 1).trim();
                     if (!s.isEmpty() && !msg.isEmpty()) {
                         list.add(new CapturedEntry(s, msg, postTime));
                         continue;
                     }
                 }
-                if (!fallbackTitle.isEmpty() && !raw.isEmpty()) {
+                if (!raw.isEmpty()) {
                     list.add(new CapturedEntry(fallbackTitle, raw, postTime));
                 }
             }
             if (!list.isEmpty()) return list;
         }
 
-        // 3. Standard single message EXTRA_BIG_TEXT / EXTRA_TEXT
         CharSequence textSeq = extras.getCharSequence(Notification.EXTRA_BIG_TEXT);
         if (textSeq == null) {
             textSeq = extras.getCharSequence(Notification.EXTRA_TEXT);
         }
-        if (textSeq != null && !fallbackTitle.isEmpty()) {
-            String msg = textSeq.toString().trim();
+        if (textSeq != null) {
+            String msg = stripBidi(textSeq.toString());
             if (!msg.isEmpty()) {
                 list.add(new CapturedEntry(fallbackTitle, msg, postTime));
             }
@@ -255,30 +461,50 @@ public class NotificationRecoveryService extends NotificationListenerService {
         return list;
     }
 
+    private static String stripBidi(String input) {
+        if (input == null) return "";
+        return input.replaceAll("[\\u200E\\u200F\\u202A-\\u202E\\u2066-\\u2069]", "").trim();
+    }
+
+    private static String normalizeSender(String input) {
+        String s = stripBidi(input);
+        // Strip trailing WhatsApp count badge like "أحمد (3 رسائل)" or "Ahmed (2 messages)"
+        s = s.replaceAll("\\s*\\(\\d+\\s*(رسائل|رسالة|messages|new messages)\\)\\s*$", "");
+        return s.trim();
+    }
+
+    private static String normalizeArabic(String input) {
+        return stripBidi(input)
+                .replaceAll("[\\u064B-\\u065F\\u0670]", "")
+                .toLowerCase();
+    }
+
     private static boolean isSummaryLine(String text) {
-        String lower = text.toLowerCase();
+        String lower = normalizeArabic(text);
         return lower.contains("new messages")
-                || text.contains("رسائل جديدة")
+                || lower.contains("رسائل جديدة")
                 || lower.contains("messages from")
                 || lower.contains("checking for new messages");
     }
 
     private static boolean isDeletedMarker(String text) {
-        String lower = text.toLowerCase();
-        return text.contains("تم حذف هذه الرسالة")
-                || text.contains("حذفت هذه الرسالة")
-                || text.contains("تمت إزالة هذه الرسالة")
-                || lower.contains("this message was deleted")
-                || lower.contains("you deleted this message")
-                || lower.contains("message was deleted");
+        String norm = normalizeArabic(text);
+        return norm.contains("تم حذف هذه الرسالة")
+                || norm.contains("حذفت هذه الرسالة")
+                || norm.contains("تم مسح هذه الرسالة")
+                || norm.contains("تمت إزالة هذه الرسالة")
+                || norm.contains("حذف المرسل هذه الرسالة")
+                || norm.contains("this message was deleted")
+                || norm.contains("you deleted this message")
+                || norm.contains("message was deleted");
     }
 
     private static String classifyMessageType(String text) {
-        String lower = text.toLowerCase();
-        if (lower.contains("voice message") || text.contains("رسالة صوتية") || lower.contains("audio")) {
+        String lower = normalizeArabic(text);
+        if (lower.contains("voice message") || lower.contains("رسالة صوتية") || lower.contains("audio")) {
             return "audio";
         }
-        if (lower.contains("photo") || text.contains("صورة") || lower.contains("image")) {
+        if (lower.contains("photo") || lower.contains("صورة") || lower.contains("image")) {
             return "image";
         }
         return "text";
@@ -348,6 +574,7 @@ public class NotificationRecoveryService extends NotificationListenerService {
             JSONObject record = new JSONObject();
             long now = System.currentTimeMillis();
             record.put("id", "media-" + now + "-" + Math.abs(source.getName().hashCode()));
+            record.put("channel", "whatsapp");
             record.put("chatName", senderName != null && !senderName.isEmpty() ? senderName : "وسائط واتساب المرصودة");
             record.put("sender", senderName != null && !senderName.isEmpty() ? senderName : "وسائط واتساب");
             record.put("type", mediaType);
@@ -482,11 +709,29 @@ public class NotificationRecoveryService extends NotificationListenerService {
         }
     }
 
+    private static JSONObject readJsonObject(File file) {
+        if (!file.exists()) return new JSONObject();
+        try {
+            String raw = readFileString(file);
+            return raw.trim().isEmpty() ? new JSONObject() : new JSONObject(raw);
+        } catch (Exception e) {
+            return new JSONObject();
+        }
+    }
+
     private static void writeJsonArray(File file, JSONArray array) {
         try (FileOutputStream fos = new FileOutputStream(file)) {
             fos.write(array.toString().getBytes(StandardCharsets.UTF_8));
         } catch (Exception e) {
-            Log.e(TAG, "Error writing JSON file: " + file.getName(), e);
+            Log.e(TAG, "Error writing JSON array: " + file.getName(), e);
+        }
+    }
+
+    private static void writeJsonObject(File file, JSONObject obj) {
+        try (FileOutputStream fos = new FileOutputStream(file)) {
+            fos.write(obj.toString().getBytes(StandardCharsets.UTF_8));
+        } catch (Exception e) {
+            Log.e(TAG, "Error writing JSON object: " + file.getName(), e);
         }
     }
 
@@ -506,7 +751,13 @@ public class NotificationRecoveryService extends NotificationListenerService {
 
     @Override
     public void onDestroy() {
+        isServiceRunning = false;
         stopObservers();
+        if (smsObserver != null) {
+            try {
+                getContentResolver().unregisterContentObserver(smsObserver);
+            } catch (Exception ignored) {}
+        }
         executor.shutdownNow();
         super.onDestroy();
     }

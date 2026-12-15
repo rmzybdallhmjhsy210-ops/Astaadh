@@ -1,16 +1,23 @@
 export type MessageType = 'text' | 'audio' | 'image';
 
+export type MessageChannel = 'whatsapp' | 'sms';
+
 export type RecoverySource =
   | 'live_notification'
   | 'backup_archive'
   | 'media_folder_scan'
   | 'sqlite_msgstore'
+  | 'sms_inbox'
+  | 'sms_backup'
+  | 'system_file_scan'
   | 'simulation';
 
 export interface RecoveredMessage {
   id: string;
+  channel?: MessageChannel;
   chatName: string;
   sender: string;
+  phoneNumber?: string;
   type: MessageType;
   content: string;
   mediaDataUrl?: string;
@@ -46,6 +53,7 @@ export interface EncryptedVaultBundle {
 export interface MessageFilterOptions {
   query: string;
   type: 'all' | MessageType;
+  channel?: 'all' | MessageChannel;
   sourceGroup: 'all' | 'pre_install' | 'live';
   chatName: string;
   deletionScope?: 'deleted_only' | 'buffered_only';
@@ -56,6 +64,7 @@ export interface RecoveryStats {
   deletedTotal: number;
   bufferedTotal: number;
   textCount: number;
+  smsCount: number;
   audioCount: number;
   imageCount: number;
   preInstallCount: number;

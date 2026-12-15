@@ -19,6 +19,7 @@ export interface SqliteScanResult {
 const SQLITE_HEADER = 'SQLite format 3';
 
 function isLikelySchemaOrNoise(text: string): boolean {
+  if (/^SQLite format 3/i.test(text)) return true;
   if (/^(CREATE |PRAGMA|sqlite_|INSERT |SELECT |DROP |ALTER |INDEX |TRIGGER |BEGIN |COMMIT )/i.test(text)) {
     return true;
   }

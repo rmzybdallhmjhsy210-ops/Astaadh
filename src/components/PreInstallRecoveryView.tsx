@@ -16,11 +16,14 @@ import { createVoiceNoteWavDataUrl } from '../utils/audioSynth';
 import { sha256Hex } from '../utils/cryptoVault';
 import {
   isNativeAndroidRuntime,
+  requestAndroidAllFilesAccess,
   requestAndroidStorageAccess,
   scanAndroidPreInstallMedia,
+  scanAndroidWhatsAppAndSystemFiles,
+  SystemFileScanReport,
 } from '../utils/nativeBridge';
 import { scanMsgstoreBuffer } from '../utils/sqliteScanner';
-import { parseWhatsAppChatExport } from '../utils/whatsappParser';
+import { formatBytesArabic, parseWhatsAppChatExport } from '../utils/whatsappParser';
 
 interface PreInstallRecoveryViewProps {
   onImportRecoveredBatch: (newMessages: RecoveredMessage[]) => Promise<void>;
@@ -68,6 +71,7 @@ export const PreInstallRecoveryView: React.FC<PreInstallRecoveryViewProps> = ({
   const [selectedIds, setSelectedIds] = useState<Record<string, boolean>>({});
   const [candidateSearch, setCandidateSearch] = useState('');
   const [savedNotice, setSavedNotice] = useState('');
+  const [systemScanReport, setSystemScanReport] = useState<SystemFileScanReport | null>(null);
 
   const isApkRuntime = isNativeAndroidRuntime();
 
@@ -239,6 +243,33 @@ export const PreInstallRecoveryView: React.FC<PreInstallRecoveryViewProps> = ({
       ]);
     } catch (err) {
       setErrorMsg(err instanceof Error ? err.message : 'تعذر فحص مجلدات الهاتف.');
+    } finally {
+      setIsScanning(false);
+    }
+  };
+
+  const scanDeepWhatsAppAndSystem = async () => {
+    setIsScanning(true);
+    setErrorMsg('');
+    setSavedNotice('');
+    try {
+      const report = await scanAndroidWhatsAppAndSystemFiles();
+      setSystemScanReport(report);
+      if (report.items.length > 0) {
+        stageCandidates(report.items, true);
+      }
+      setScanSummaries((prev) => [
+        {
+          fileName: 'فحص مجلدات الواتساب والنظام العميق',
+          recoveredCount: report.items.length,
+          deletedMarkersCount: 0,
+          mediaRecoveredCount: report.items.filter((i) => i.type !== 'text').length,
+          details: `تم فحص ${report.directories.filter((d) => d.exists).length} مجلد واكتشاف ${report.discoveredFiles.length} ملف قاعدة بيانات/نسخة احتياطية.`,
+        },
+        ...prev,
+      ]);
+    } catch (err) {
+      setErrorMsg(err instanceof Error ? err.message : 'يرجى منح صلاحية الوصول لجميع الملفات أولاً.');
     } finally {
       setIsScanning(false);
     }
@@ -674,20 +705,92 @@ export const PreInstallRecoveryView: React.FC<PreInstallRecoveryViewProps> = ({
               </button>
 
               {isApkRuntime && (
-                <button
-                  type="button"
-                  onClick={() => void scanPhoneMediaFolders()}
-                  disabled={isScanning}
-                  className="flex min-h-[46px] items-center gap-2 rounded-xl bg-[#0D7A5F] px-4 py-2.5 text-xs font-semibold text-white transition-colors hover:bg-[#0A624C] disabled:opacity-60"
-                >
-                  <FolderSearch className="h-4 w-4" />
-                  <span>فحص مجلدات واتساب على الهاتف</span>
-                </button>
+                <>
+                  <button
+                    type="button"
+                    onClick={() => void scanPhoneMediaFolders()}
+                    disabled={isScanning}
+                    className="flex min-h-[46px] items-center gap-2 rounded-xl bg-[#0D7A5F] px-4 py-2.5 text-xs font-semibold text-white transition-colors hover:bg-[#0A624C] disabled:opacity-60"
+                  >
+                    <FolderSearch className="h-4 w-4" />
+                    <span>فحص وسائط واتساب</span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => void scanDeepWhatsAppAndSystem()}
+                    disabled={isScanning}
+                    className="flex min-h-[46px] items-center gap-2 rounded-xl bg-slate-900 px-4 py-2.5 text-xs font-semibold text-white transition-colors hover:bg-slate-800 disabled:opacity-60"
+                  >
+                    <Database className="h-4 w-4" />
+                    <span>دخول ملفات الواتساب والنظام</span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => void requestAndroidAllFilesAccess()}
+                    className="flex min-h-[46px] items-center gap-2 rounded-xl border border-slate-300 bg-white px-4 py-2.5 text-xs font-semibold text-slate-800 hover:bg-slate-50"
+                  >
+                    <span>منح صلاحية جميع الملفات</span>
+                  </button>
+                </>
               )}
             </div>
           </div>
         </section>
       </div>
+
+      {systemScanReport && (
+        <section className="space-y-4 rounded-2xl border border-slate-200 bg-white p-6">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div>
+              <h2 className="font-display text-base font-bold text-slate-900">
+                نتائج فحص مجلدات الواتساب والنظام على الجهاز
+              </h2>
+              <p className="text-xs text-slate-600">
+                صلاحية جميع الملفات: {systemScanReport.allFilesAccess ? 'ممنوحة' : 'محدودة'} · صلاحيات Root للنظام:{' '}
+                {systemScanReport.rootAvailable ? 'متوفرة' : 'غير متوفرة (يقوم أندرويد بحماية /data/data تلقائياً)'}
+              </p>
+            </div>
+          </div>
+
+          <div className="grid grid-cols-1 gap-2 md:grid-cols-2">
+            {systemScanReport.directories
+              .filter((d) => d.exists)
+              .map((dir) => (
+                <div key={dir.path} className="flex items-center justify-between gap-2 rounded-xl border border-slate-200 bg-slate-50 px-3 py-2 text-xs">
+                  <span className="truncate font-mono-num text-slate-700" dir="ltr">
+                    {dir.path}
+                  </span>
+                  <span className="shrink-0 font-mono-num font-semibold text-[#0D7A5F]">
+                    {dir.fileCount} ملف
+                  </span>
+                </div>
+              ))}
+          </div>
+
+          {systemScanReport.discoveredFiles.length > 0 && (
+            <div className="divide-y divide-slate-200 rounded-xl border border-slate-200">
+              {systemScanReport.discoveredFiles.map((f) => (
+                <div key={f.path} className="flex flex-wrap items-center justify-between gap-2 px-4 py-3 text-xs">
+                  <div className="min-w-0">
+                    <div className="font-mono-num font-bold text-slate-900" dir="ltr">
+                      {f.name}
+                    </div>
+                    <div className="truncate font-mono-num text-slate-500" dir="ltr">
+                      {f.path}
+                    </div>
+                  </div>
+                  <div className="flex shrink-0 items-center gap-3 text-slate-600">
+                    <span className="font-mono-num">{formatBytesArabic(f.sizeBytes)}</span>
+                    <span className={f.encrypted ? 'font-semibold text-amber-700' : 'font-semibold text-[#0D7A5F]'}>
+                      {f.encrypted ? 'مشفر (.crypt)' : 'قابل للقراءة'}
+                    </span>
+                  </div>
+                </div>
+              ))}
+            </div>
+          )}
+        </section>
+      )}
 
       {errorMsg && (
         <div role="alert" className="rounded-xl border border-rose-200 bg-rose-50 px-4 py-3 text-xs text-rose-700">

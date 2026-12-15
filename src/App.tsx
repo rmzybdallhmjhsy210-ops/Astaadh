@@ -1,7 +1,8 @@
 import React, { useCallback, useEffect, useMemo, useState } from 'react';
 import {
-  ArchiveRestore,
   FolderArchive,
+  FolderSearch,
+  Mail,
   MessageSquareText,
   Shield,
   Smartphone,
@@ -9,6 +10,7 @@ import {
 import { ApkBuilderView } from './components/ApkBuilderView';
 import { PreInstallRecoveryView } from './components/PreInstallRecoveryView';
 import { RecoveredFeedView } from './components/RecoveredFeedView';
+import { SmsRecoveryView } from './components/SmsRecoveryView';
 import { VaultLockScreen } from './components/VaultLockScreen';
 import { VaultSecurityView } from './components/VaultSecurityView';
 import {
@@ -27,15 +29,19 @@ import {
   saveMessagesToVault,
 } from './utils/vaultDb';
 import {
-  getNativePermissionState,
+  AndroidSystemStatus,
+  getAndroidSystemStatus,
   isNativeAndroidRuntime,
+  openAndroidAppDetailsSettings,
   openAndroidNotificationSettings,
-  requestAndroidStorageAccess,
+  requestAndroidAllFilesAccess,
+  requestAndroidIgnoreBatteryOptimizations,
+  requestAndroidSmsPermission,
   syncNativeCapturedMessages,
 } from './utils/nativeBridge';
 import { computeRecoveryStats } from './utils/whatsappParser';
 
-type ActiveTab = 'feed' | 'preinstall' | 'vault' | 'apk';
+type ActiveTab = 'feed' | 'sms' | 'preinstall' | 'vault' | 'apk';
 
 export default function App() {
   const [activeTab, setActiveTab] = useState<ActiveTab>('feed');
@@ -47,9 +53,16 @@ export default function App() {
   const [encryptedByteSize, setEncryptedByteSize] = useState(0);
   const [iconError, setIconError] = useState(false);
   const [isApkRuntime] = useState(() => isNativeAndroidRuntime());
-  const [nativePerms, setNativePerms] = useState({
+  const [systemStatus, setSystemStatus] = useState<AndroidSystemStatus>({
     notificationAccess: false,
+    serviceConnected: false,
     storageAccess: false,
+    allFilesAccess: false,
+    smsAccess: false,
+    batteryOptimizedIgnored: false,
+    androidSdk: 0,
+    bufferedCount: 0,
+    hasRootAccess: false,
   });
   const [syncingNative, setSyncingNative] = useState(false);
 
@@ -74,7 +87,8 @@ export default function App() {
 
   useEffect(() => {
     const params = new URLSearchParams(window.location.search);
-    if (params.get('tab') === 'preinstall') setActiveTab('preinstall');
+    if (params.get('tab') === 'sms') setActiveTab('sms');
+    if (params.get('tab') === 'preinstall' || params.get('tab') === 'files') setActiveTab('preinstall');
     if (params.get('tab') === 'vault') setActiveTab('vault');
     if (params.get('tab') === 'apk') setActiveTab('apk');
     void loadVault();
@@ -111,8 +125,8 @@ export default function App() {
     if (!isApkRuntime || isLocked || !meta) return;
     setSyncingNative(true);
     try {
-      const perms = await getNativePermissionState();
-      setNativePerms(perms);
+      const status = await getAndroidSystemStatus();
+      setSystemStatus(status);
       const { newMessages, deletionEvents } = await syncNativeCapturedMessages();
 
       if (newMessages.length === 0 && deletionEvents.length === 0) {
@@ -122,7 +136,7 @@ export default function App() {
       let next = [...messages];
       let changed = false;
 
-      // 1. Apply incoming messages (or promote an already-buffered message if same id arrived as deleted)
+      // 1. Apply incoming buffered or deleted messages
       for (const incoming of newMessages) {
         const idx = next.findIndex((m) => m.id === incoming.id);
         if (idx === -1) {
@@ -138,7 +152,7 @@ export default function App() {
         }
       }
 
-      // 2. Process explicit deletion events against already-synced buffered messages
+      // 2. Promote any already-synced buffered message matching deletion event
       for (const ev of deletionEvents) {
         let matchIdx = ev.id ? next.findIndex((m) => m.id === ev.id) : -1;
         if (matchIdx === -1 && (ev.sender || ev.chatName)) {
@@ -270,7 +284,8 @@ export default function App() {
     Icon: React.ComponentType<{ className?: string }>;
   }> = [
     { id: 'feed', label: 'الرسائل المحذوفة', mobileLabel: 'المحذوفة', Icon: MessageSquareText },
-    { id: 'preinstall', label: 'استعادة النصوص', mobileLabel: 'استعادة النصوص', Icon: ArchiveRestore },
+    { id: 'sms', label: 'رسائل SMS', mobileLabel: 'SMS', Icon: Mail },
+    { id: 'preinstall', label: 'ملفات الواتساب والنظام', mobileLabel: 'الملفات', Icon: FolderSearch },
     { id: 'vault', label: 'الخزنة المشفرة', mobileLabel: 'الخزنة', Icon: Shield },
     { id: 'apk', label: 'تحويل إلى APK', mobileLabel: 'APK', Icon: Smartphone },
   ];
@@ -279,7 +294,7 @@ export default function App() {
     <div className="min-h-screen bg-[#F6F8F7] pb-20 md:pb-10">
       {/* Three-Zone Top Bar Contract */}
       <header className="sticky top-0 z-30 border-b border-slate-200 bg-white/95 backdrop-blur-md">
-        <div className="mx-auto flex h-14 max-w-7xl items-center justify-between gap-8 px-4 sm:px-6">
+        <div className="mx-auto flex h-14 max-w-7xl items-center justify-between gap-4 px-4 sm:px-6">
           {/* Zone 1: Single-line Brand Wordmark */}
           <a
             href="#top"
@@ -305,8 +320,8 @@ export default function App() {
             <span>أثر</span>
           </a>
 
-          {/* Zone 2: 4 single-line text nav links */}
-          <nav aria-label="التنقل الرئيسي" className="hidden items-center gap-6 md:flex">
+          {/* Zone 2: Single-line text nav links */}
+          <nav aria-label="التنقل الرئيسي" className="hidden items-center gap-5 md:flex">
             {navItems.map((item) => {
               const isActive = activeTab === item.id;
               return (
@@ -336,11 +351,11 @@ export default function App() {
           <div className="shrink-0">
             <button
               type="button"
-              onClick={() => setActiveTab('preinstall')}
+              onClick={() => setActiveTab('sms')}
               className="flex min-h-[38px] items-center gap-1.5 whitespace-nowrap rounded-xl bg-slate-900 px-4 py-2 text-xs font-semibold text-white transition-colors hover:bg-slate-800"
             >
               <FolderArchive className="h-3.5 w-3.5" />
-              <span>استعادة نصوص</span>
+              <span>استعادة SMS</span>
             </button>
           </div>
         </div>
@@ -350,48 +365,87 @@ export default function App() {
       <main id="top" className="mx-auto max-w-7xl px-4 py-6 sm:px-6 sm:py-8">
         {isApkRuntime && (
           <section
-            aria-label="حالة خدمة أندرويد"
-            className="mb-6 flex flex-col gap-3 rounded-2xl border border-slate-200 bg-white p-4 sm:flex-row sm:items-center sm:justify-between"
+            aria-label="حالة خدمة أندرويد ومنع إيقاف النظام"
+            className="mb-6 space-y-3 rounded-2xl border border-slate-200 bg-white p-4"
           >
-            <div className="space-y-0.5">
-              <h2 className="font-display text-sm font-bold text-slate-900">
-                وضع تطبيق الأندرويد النشط
-              </h2>
-              <p className="text-xs text-slate-600">
-                الإشعارات: {nativePerms.notificationAccess ? 'مفعّلة' : 'غير مفعّلة'} · الوسائط:{' '}
-                {nativePerms.storageAccess ? 'مفعّلة' : 'غير مفعّلة'}
-              </p>
-            </div>
-            <div className="flex flex-wrap items-center gap-2">
-              {!nativePerms.notificationAccess && (
-                <button
-                  type="button"
-                  onClick={() => void openAndroidNotificationSettings()}
-                  className="min-h-[40px] rounded-xl bg-amber-600 px-3.5 py-2 text-xs font-semibold text-white hover:bg-amber-700"
-                >
-                  تفعيل رصد الإشعارات
-                </button>
-              )}
-              {!nativePerms.storageAccess && (
-                <button
-                  type="button"
-                  onClick={async () => {
-                    const ok = await requestAndroidStorageAccess();
-                    setNativePerms((p) => ({ ...p, storageAccess: ok }));
-                  }}
-                  className="min-h-[40px] rounded-xl border border-slate-300 bg-white px-3.5 py-2 text-xs font-semibold text-slate-800"
-                >
-                  منح صلاحية الوسائط
-                </button>
-              )}
+            <div className="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
+              <div className="space-y-1">
+                <h2 className="font-display text-sm font-bold text-slate-900">
+                  لوحة تحكم الأندرويد ومنع إيقاف مراقبة الإشعارات
+                </h2>
+                <p className="text-xs leading-relaxed text-slate-600">
+                  الإشعارات: {systemStatus.notificationAccess ? 'ممنوحة' : 'غير ممنوحة'} · اتصال الخدمة:{' '}
+                  <span className={systemStatus.serviceConnected ? 'font-semibold text-[#0D7A5F]' : 'font-semibold text-rose-700'}>
+                    {systemStatus.serviceConnected ? 'متصلة ونشطة' : 'متوقفة من النظام'}
+                  </span>{' '}
+                  · البطارية: {systemStatus.batteryOptimizedIgnored ? 'مستثناة' : 'مقيدة'} · ملفات النظام:{' '}
+                  {systemStatus.allFilesAccess ? 'ممنوحة' : 'محدودة'} · SMS:{' '}
+                  {systemStatus.smsAccess ? 'ممنوحة' : 'غير ممنوحة'} · المرصود بالمخزن المؤقت: {systemStatus.bufferedCount}
+                </p>
+              </div>
+
               <button
                 type="button"
                 disabled={syncingNative}
                 onClick={() => void syncFromAndroidApk()}
-                className="min-h-[40px] rounded-xl bg-[#0D7A5F] px-4 py-2 text-xs font-semibold text-white hover:bg-[#0A624C] disabled:opacity-60"
+                className="min-h-[40px] shrink-0 rounded-xl bg-[#0D7A5F] px-4 py-2 text-xs font-semibold text-white hover:bg-[#0A624C] disabled:opacity-60"
               >
                 {syncingNative ? 'جاري المزامنة...' : 'مزامنة المرصود الآن'}
               </button>
+            </div>
+
+            <div className="flex flex-wrap items-center gap-2 border-t border-slate-100 pt-3">
+              {!systemStatus.notificationAccess && (
+                <button
+                  type="button"
+                  onClick={() => void openAndroidNotificationSettings()}
+                  className="min-h-[38px] rounded-xl bg-amber-600 px-3.5 py-1.5 text-xs font-semibold text-white hover:bg-amber-700"
+                >
+                  تفعيل رصد الإشعارات
+                </button>
+              )}
+              {!systemStatus.serviceConnected && (
+                <button
+                  type="button"
+                  onClick={() => void openAndroidAppDetailsSettings()}
+                  className="min-h-[38px] rounded-xl border border-rose-300 bg-rose-50 px-3.5 py-1.5 text-xs font-semibold text-rose-800 hover:bg-rose-100"
+                >
+                  السماح بالإعدادات المقيدة (معلومات التطبيق)
+                </button>
+              )}
+              {!systemStatus.batteryOptimizedIgnored && (
+                <button
+                  type="button"
+                  onClick={() => void requestAndroidIgnoreBatteryOptimizations()}
+                  className="min-h-[38px] rounded-xl border border-slate-300 bg-white px-3.5 py-1.5 text-xs font-semibold text-slate-800 hover:bg-slate-50"
+                >
+                  منع إيقاف النظام (استثناء البطارية)
+                </button>
+              )}
+              {!systemStatus.allFilesAccess && (
+                <button
+                  type="button"
+                  onClick={async () => {
+                    const ok = await requestAndroidAllFilesAccess();
+                    setSystemStatus((s) => ({ ...s, allFilesAccess: ok }));
+                  }}
+                  className="min-h-[38px] rounded-xl border border-slate-300 bg-white px-3.5 py-1.5 text-xs font-semibold text-slate-800 hover:bg-slate-50"
+                >
+                  منح صلاحية جميع ملفات الواتساب والنظام
+                </button>
+              )}
+              {!systemStatus.smsAccess && (
+                <button
+                  type="button"
+                  onClick={async () => {
+                    const ok = await requestAndroidSmsPermission();
+                    setSystemStatus((s) => ({ ...s, smsAccess: ok }));
+                  }}
+                  className="min-h-[38px] rounded-xl border border-slate-300 bg-white px-3.5 py-1.5 text-xs font-semibold text-slate-800 hover:bg-slate-50"
+                >
+                  منح صلاحية رسائل SMS
+                </button>
+              )}
             </div>
           </section>
         )}
@@ -406,6 +460,14 @@ export default function App() {
             onDeleteMessage={handleDeleteMessage}
             onLoadDemoExamples={handleLoadDemoExamples}
             onGoToTextRecovery={() => setActiveTab('preinstall')}
+            onGoToSmsRecovery={() => setActiveTab('sms')}
+          />
+        )}
+
+        {activeTab === 'sms' && (
+          <SmsRecoveryView
+            onImportRecoveredBatch={handleImportRecoveredBatch}
+            onNavigateToFeed={() => setActiveTab('feed')}
           />
         )}
 
@@ -435,7 +497,7 @@ export default function App() {
       {/* Mobile Fixed Bottom Tab Bar (56px height, <15% viewport cap) */}
       <nav
         aria-label="التنقل السفلي"
-        className="fixed bottom-0 left-0 right-0 z-40 grid h-14 grid-cols-4 border-t border-slate-200 bg-white/95 backdrop-blur-md pb-safe md:hidden"
+        className="fixed bottom-0 left-0 right-0 z-40 grid h-14 grid-cols-5 border-t border-slate-200 bg-white/95 backdrop-blur-md pb-safe md:hidden"
       >
         {navItems.map(({ id, mobileLabel, Icon }) => {
           const isActive = activeTab === id;
@@ -449,7 +511,7 @@ export default function App() {
               }`}
             >
               <Icon className="h-5 w-5" />
-              <span>{mobileLabel}</span>
+              <span className="truncate max-w-full px-0.5">{mobileLabel}</span>
             </button>
           );
         })}

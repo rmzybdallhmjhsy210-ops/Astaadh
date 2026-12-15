@@ -212,7 +212,14 @@ export function parseWhatsAppChatExport(rawText: string, fileName = 'محادث�
 }
 
 export function isPreInstallSource(source: RecoverySource): boolean {
-  return source === 'backup_archive' || source === 'media_folder_scan' || source === 'sqlite_msgstore';
+  return (
+    source === 'backup_archive' ||
+    source === 'media_folder_scan' ||
+    source === 'sqlite_msgstore' ||
+    source === 'sms_backup' ||
+    source === 'sms_inbox' ||
+    source === 'system_file_scan'
+  );
 }
 
 export function filterMessages(
@@ -221,17 +228,20 @@ export function filterMessages(
 ): RecoveredMessage[] {
   const q = options.query.trim().toLowerCase();
   const scope = options.deletionScope || 'deleted_only';
+  const channelFilter = options.channel || 'all';
 
   return messages.filter((msg) => {
+    const msgChannel = msg.channel || (msg.source === 'sms_inbox' || msg.source === 'sms_backup' ? 'sms' : 'whatsapp');
     if (scope === 'deleted_only' && !msg.isDeletedBySender) return false;
     if (scope === 'buffered_only' && msg.isDeletedBySender) return false;
+    if (channelFilter !== 'all' && msgChannel !== channelFilter) return false;
     if (options.type !== 'all' && msg.type !== options.type) return false;
     if (options.sourceGroup === 'pre_install' && !isPreInstallSource(msg.source)) return false;
     if (options.sourceGroup === 'live' && isPreInstallSource(msg.source)) return false;
     if (options.chatName !== 'all' && msg.chatName !== options.chatName) return false;
 
     if (q) {
-      const haystack = `${msg.chatName} ${msg.sender} ${msg.content} ${msg.mediaFileName || ''}`.toLowerCase();
+      const haystack = `${msg.chatName} ${msg.sender} ${msg.phoneNumber || ''} ${msg.content} ${msg.mediaFileName || ''}`.toLowerCase();
       if (!haystack.includes(q)) return false;
     }
     return true;
@@ -242,6 +252,7 @@ export function computeRecoveryStats(messages: RecoveredMessage[]): RecoveryStat
   let deletedTotal = 0;
   let bufferedTotal = 0;
   let textCount = 0;
+  let smsCount = 0;
   let audioCount = 0;
   let imageCount = 0;
   let preInstallCount = 0;
@@ -249,8 +260,10 @@ export function computeRecoveryStats(messages: RecoveredMessage[]): RecoveryStat
   const chatSet = new Set<string>();
 
   for (const msg of messages) {
+    const msgChannel = msg.channel || (msg.source === 'sms_inbox' || msg.source === 'sms_backup' ? 'sms' : 'whatsapp');
     if (msg.isDeletedBySender) {
       deletedTotal++;
+      if (msgChannel === 'sms') smsCount++;
       if (msg.type === 'text') textCount++;
       if (msg.type === 'audio') audioCount++;
       if (msg.type === 'image') imageCount++;
@@ -267,6 +280,7 @@ export function computeRecoveryStats(messages: RecoveredMessage[]): RecoveryStat
     deletedTotal,
     bufferedTotal,
     textCount,
+    smsCount,
     audioCount,
     imageCount,
     preInstallCount,

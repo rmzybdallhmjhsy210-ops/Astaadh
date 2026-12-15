@@ -99,7 +99,7 @@ jobs:
     fileName: 'NotificationRecoveryService.java',
     path: 'android-native/NotificationRecoveryService.java',
     language: 'java',
-    content: `// Native Android NotificationListenerService + WhatsApp Voice Notes / Images backup queue
+    content: `// Native Android NotificationListenerService (Foreground Keep-Alive + Auto-Rebind) + SMS Watchdog + WhatsApp Media Backup
 // Located in android-native/NotificationRecoveryService.java and injected automatically into APK builds.`,
   },
   {
@@ -108,8 +108,8 @@ jobs:
     fileName: 'WhatsAppRecoveryPlugin.java',
     path: 'android-native/WhatsAppRecoveryPlugin.java',
     language: 'java',
-    content: `// Exposes hasNotificationAccess, openNotificationAccessSettings, requestStoragePermission,
-// syncCapturedMessages, and scanPreInstallWhatsAppMedia to the encrypted local vault UI.`,
+    content: `// Exposes getSystemStatus, openAppDetailsSettings, requestIgnoreBatteryOptimizations, requestAllFilesAccess,
+// requestSmsPermission, scanDeviceSmsMessages, scanWhatsAppAndSystemFiles, and syncCapturedMessages.`,
   },
   {
     id: 'mainactivity',
@@ -137,15 +137,21 @@ public class MainActivity extends BridgeActivity {
     path: 'android-native/AndroidManifest.snippet.xml',
     language: 'xml',
     content: `<uses-permission android:name="android.permission.READ_EXTERNAL_STORAGE" android:maxSdkVersion="32" />
+<uses-permission android:name="android.permission.MANAGE_EXTERNAL_STORAGE" />
 <uses-permission android:name="android.permission.READ_MEDIA_IMAGES" />
 <uses-permission android:name="android.permission.READ_MEDIA_AUDIO" />
+<uses-permission android:name="android.permission.READ_SMS" />
 <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
 <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
+<uses-permission android:name="android.permission.FOREGROUND_SERVICE_DATA_SYNC" />
+<uses-permission android:name="android.permission.REQUEST_IGNORE_BATTERY_OPTIMIZATIONS" />
+<uses-permission android:name="android.permission.WAKE_LOCK" />
 
 <service
     android:name="com.athar.whatsapprecovery.NotificationRecoveryService"
-    android:label="أثر — مستمع استرجاع رسائل الواتساب"
+    android:label="أثر — مستمع استرجاع رسائل الواتساب وSMS"
     android:permission="android.permission.BIND_NOTIFICATION_LISTENER_SERVICE"
+    android:foregroundServiceType="dataSync"
     android:exported="true">
     <intent-filter>
         <action android:name="android.service.notification.NotificationListenerService" />

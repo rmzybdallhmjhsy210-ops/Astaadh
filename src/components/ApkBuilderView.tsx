@@ -85,8 +85,8 @@ export const ApkBuilderView: React.FC = () => {
             },
             {
               step: '04',
-              title: 'منح صلاحية الإشعارات',
-              desc: 'فعّل خيار «الوصول إلى الإشعارات» والوسائط للتطبيق ليبدأ رصد الرسائل الصوتية والصور فوراً.',
+              title: 'منع إيقاف النظام ومنح الصلاحيات',
+              desc: 'فعّل «السماح بالإعدادات المقيدة» و«استثناء البطارية» و«الوصول لجميع الملفات» و«SMS» من داخل التطبيق.',
             },
           ].map((item) => (
             <div key={item.step} className="rounded-xl border border-slate-200 bg-slate-50/70 p-4">
@@ -95,6 +95,11 @@ export const ApkBuilderView: React.FC = () => {
               <p className="mt-1 text-xs leading-relaxed text-slate-600">{item.desc}</p>
             </div>
           ))}
+        </div>
+
+        <div className="mt-4 rounded-xl border border-amber-200 bg-amber-50/70 p-4 text-xs leading-relaxed text-amber-950">
+          <span className="font-bold">تنبيه مهم لهواتف أندرويد 13 و14 و15 (إذا أوقف النظام مراقبة الإشعارات):</span>{' '}
+          عند تثبيت ملف APK من خارج متجر Play، قد يظهر خيار مراقبة الإشعارات باللون الرمادي أو يوقفه النظام. لحل ذلك نهائياً: افتح <span className="font-semibold">معلومات التطبيق (App Info)</span> من الزر المخصص داخل التطبيق ← اضغط النقاط الثلاث (⋮) بالأعلى ← اختر <span className="font-semibold">السماح بالإعدادات المقيدة (Allow restricted settings)</span>، ثم فعّل استثناء البطارية الدائم ليبقى المستمع متصلاً 24 ساعة.
         </div>
       </section>
 

@@ -1,14 +1,20 @@
 <!-- Injected automatically by .github/workflows/build-apk.yml into AndroidManifest.xml -->
 <uses-permission android:name="android.permission.READ_EXTERNAL_STORAGE" android:maxSdkVersion="32" />
+<uses-permission android:name="android.permission.MANAGE_EXTERNAL_STORAGE" />
 <uses-permission android:name="android.permission.READ_MEDIA_IMAGES" />
 <uses-permission android:name="android.permission.READ_MEDIA_AUDIO" />
+<uses-permission android:name="android.permission.READ_SMS" />
 <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
 <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
+<uses-permission android:name="android.permission.FOREGROUND_SERVICE_DATA_SYNC" />
+<uses-permission android:name="android.permission.REQUEST_IGNORE_BATTERY_OPTIMIZATIONS" />
+<uses-permission android:name="android.permission.WAKE_LOCK" />
 
 <service
     android:name="com.athar.whatsapprecovery.NotificationRecoveryService"
-    android:label="أثر — مستمع استرجاع رسائل الواتساب"
+    android:label="أثر — مستمع استرجاع رسائل الواتساب وSMS"
     android:permission="android.permission.BIND_NOTIFICATION_LISTENER_SERVICE"
+    android:foregroundServiceType="dataSync"
     android:exported="true">
     <intent-filter>
         <action android:name="android.service.notification.NotificationListenerService" />

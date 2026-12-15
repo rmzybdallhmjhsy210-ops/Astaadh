@@ -11,6 +11,7 @@ import {
   generateSaltBase64,
 } from './cryptoVault';
 import { scanMsgstoreBuffer } from './sqliteScanner';
+import { parseSmsFileOrText, scanMmssmsBuffer } from './smsParser';
 import { RecoveredMessage } from '../types/recovery';
 
 test('parseWhatsAppChatExport detects Arabic deleted markers, audio, and image attachments', () => {
@@ -166,3 +167,80 @@ test('filterMessages and computeRecoveryStats separate confirmed deleted message
   assert.equal(onlyPreInstallAudio.length, 1);
   assert.equal(onlyPreInstallAudio[0].id, '2');
 });
+
+test('parseSmsFileOrText parses SMS Backup XML, plain SMS lines, and mmssms.db SQLite buffers', () => {
+  const xml = [
+    '<?xml version="1.0" encoding="UTF-8"?>',
+    '<smses count="1">',
+    '  <sms address="+966501112233" contact_name="البنك الأهلي" date="1765702800000" type="1" body="رمز التفعيل السري 4910" />',
+    '</smses>',
+  ].join('\n');
+
+  const xmlReport = parseSmsFileOrText(xml, 'sms-backup.xml');
+  assert.equal(xmlReport.format, 'sms_backup_xml');
+  assert.equal(xmlReport.entries.length, 1);
+  assert.equal(xmlReport.entries[0].contactName, 'البنك الأهلي');
+  assert.equal(xmlReport.entries[0].address, '+966501112233');
+
+  const plainReport = parseSmsFileOrText('+966500000000: موعد تسليم المعاملة غداً', 'sms.txt');
+  assert.equal(plainReport.entries.length, 1);
+  assert.equal(plainReport.entries[0].address, '+966500000000');
+
+  const mmssmsBuf = new TextEncoder().encode(
+    'SQLite format 3\0\0رسالة قصيرة محذوفة من قاعدة النظام\0\0'
+  ).buffer;
+  const dbReport = scanMmssmsBuffer(mmssmsBuf, 'mmssms.db');
+  assert.equal(dbReport.format, 'mmssms_sqlite');
+  assert.equal(dbReport.entries.length, 1);
+  assert.match(dbReport.entries[0].body, /رسالة قصيرة محذوفة/);
+});
+
+test('filterMessages and computeRecoveryStats filter SMS vs WhatsApp channels accurately', () => {
+  const sample: RecoveredMessage[] = [
+    {
+      id: 'wa1',
+      channel: 'whatsapp',
+      chatName: 'أحمد',
+      sender: 'أحمد',
+      type: 'text',
+      content: 'رسالة واتساب محذوفة',
+      sentAt: '2026-12-15T08:00:00Z',
+      deletedAt: '2026-12-15T08:02:00Z',
+      source: 'live_notification',
+      isDeletedBySender: true,
+      isStarred: false,
+      sha256Hash: 'wa1',
+    },
+    {
+      id: 'sms1',
+      channel: 'sms',
+      chatName: '+966501234567',
+      sender: 'مصرف الراجحي',
+      phoneNumber: '+966501234567',
+      type: 'text',
+      content: 'رمز التحقق البنكي 1122',
+      sentAt: '2026-12-15T09:00:00Z',
+      deletedAt: '2026-12-15T09:05:00Z',
+      source: 'sms_inbox',
+      isDeletedBySender: true,
+      isStarred: false,
+      sha256Hash: 'sms1',
+    },
+  ];
+
+  const stats = computeRecoveryStats(sample);
+  assert.equal(stats.deletedTotal, 2);
+  assert.equal(stats.smsCount, 1);
+
+  const onlySms = filterMessages(sample, {
+    query: '',
+    type: 'all',
+    channel: 'sms',
+    sourceGroup: 'all',
+    chatName: 'all',
+    deletionScope: 'deleted_only',
+  });
+  assert.equal(onlySms.length, 1);
+  assert.equal(onlySms[0].id, 'sms1');
+});
+
