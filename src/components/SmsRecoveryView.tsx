@@ -131,8 +131,9 @@ export const SmsRecoveryView: React.FC<SmsRecoveryViewProps> = ({
     ]);
   };
 
-  const handleSmsFiles = async (files: FileList | null) => {
-    if (!files || files.length === 0) return;
+  const handleSmsFiles = async (fileList: File[] | FileList | null) => {
+    const selectedFiles = fileList ? Array.from(fileList) : [];
+    if (selectedFiles.length === 0) return;
     setIsScanning(true);
     setErrorMsg('');
     setSavedNotice('');
@@ -140,7 +141,7 @@ export const SmsRecoveryView: React.FC<SmsRecoveryViewProps> = ({
       const staged: RecoveredMessage[] = [];
       const logs: SmsScanLog[] = [];
 
-      for (const file of Array.from(files)) {
+      for (const file of selectedFiles) {
         const lower = file.name.toLowerCase();
         if (lower.endsWith('.db') || lower.endsWith('.sqlite') || lower.includes('mmssms')) {
           const buf = await file.arrayBuffer();
@@ -203,7 +204,11 @@ export const SmsRecoveryView: React.FC<SmsRecoveryViewProps> = ({
         }
       }
 
-      if (staged.length > 0) stageItems(staged);
+      if (staged.length > 0) {
+        stageItems(staged);
+      } else {
+        setErrorMsg('لم يتم العثور على رسائل SMS مقروءة داخل الملف المحدد.');
+      }
       setScanLogs((prev) => [...logs, ...prev]);
     } catch (err) {
       setErrorMsg(err instanceof Error ? err.message : 'تعذر قراءة ملف رسائل SMS.');
@@ -386,8 +391,14 @@ export const SmsRecoveryView: React.FC<SmsRecoveryViewProps> = ({
                 <input
                   type="file"
                   multiple
-                  accept=".xml,.json,.txt,.csv,.db,.sqlite"
-                  onChange={(e) => handleSmsFiles(e.target.files)}
+                  accept="*/*"
+                  onChange={(e) => {
+                    const snapshot = Array.from(e.target.files || []);
+                    e.target.value = '';
+                    if (snapshot.length > 0) {
+                      void handleSmsFiles(snapshot);
+                    }
+                  }}
                   disabled={isScanning}
                   className="sr-only"
                 />

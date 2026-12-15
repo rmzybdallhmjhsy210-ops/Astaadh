@@ -1,11 +1,11 @@
-import React, { useMemo, useState } from 'react';
-import JSZip from 'jszip';
+import React, { useMemo, useRef, useState } from 'react';
 import {
   CheckCircle2,
   Database,
   FileAudio,
   FileText,
   FolderSearch,
+  Loader2,
   MessageSquarePlus,
   Search,
   ShieldCheck,
@@ -24,6 +24,7 @@ import {
 } from '../utils/nativeBridge';
 import { scanMsgstoreBuffer } from '../utils/sqliteScanner';
 import { formatBytesArabic, parseWhatsAppChatExport } from '../utils/whatsappParser';
+import { extractWhatsAppZipArchive, isZipBuffer } from '../utils/zipChatExtractor';
 
 interface PreInstallRecoveryViewProps {
   onImportRecoveredBatch: (newMessages: RecoveredMessage[]) => Promise<void>;
@@ -42,8 +43,30 @@ function fileToDataUrl(blob: Blob): Promise<string> {
   return new Promise((resolve, reject) => {
     const reader = new FileReader();
     reader.onload = () => resolve(String(reader.result || ''));
-    reader.onerror = () => reject(reader.error);
+    reader.onerror = () => reject(reader.error || new Error('تعذر قراءة الملف المحدد.'));
     reader.readAsDataURL(blob);
+  });
+}
+
+async function readFileAsArrayBuffer(file: File): Promise<ArrayBuffer> {
+  if (typeof file.arrayBuffer === 'function') {
+    try {
+      return await file.arrayBuffer();
+    } catch {
+      // Fallback to FileReader for older Android WebViews
+    }
+  }
+  return new Promise((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onload = () => {
+      if (reader.result instanceof ArrayBuffer) {
+        resolve(reader.result);
+      } else {
+        reject(new Error(`تعذر قراءة بيانات الملف: ${file.name}`));
+      }
+    };
+    reader.onerror = () => reject(reader.error || new Error(`فشل فتح الملف: ${file.name}`));
+    reader.readAsArrayBuffer(file);
   });
 }
 
@@ -63,6 +86,7 @@ export const PreInstallRecoveryView: React.FC<PreInstallRecoveryViewProps> = ({
   onNavigateToFeed,
 }) => {
   const [isScanning, setIsScanning] = useState(false);
+  const [scanProgress, setScanProgress] = useState('');
   const [scanSummaries, setScanSummaries] = useState<ScanLogSummary[]>([]);
   const [errorMsg, setErrorMsg] = useState('');
   const [pastedText, setPastedText] = useState('');
@@ -72,6 +96,8 @@ export const PreInstallRecoveryView: React.FC<PreInstallRecoveryViewProps> = ({
   const [candidateSearch, setCandidateSearch] = useState('');
   const [savedNotice, setSavedNotice] = useState('');
   const [systemScanReport, setSystemScanReport] = useState<SystemFileScanReport | null>(null);
+  const [isDragging, setIsDragging] = useState(false);
+  const fileInputRef = useRef<HTMLInputElement | null>(null);
 
   const isApkRuntime = isNativeAndroidRuntime();
 
@@ -275,9 +301,12 @@ export const PreInstallRecoveryView: React.FC<PreInstallRecoveryViewProps> = ({
     }
   };
 
-  const processFiles = async (files: FileList | null) => {
-    if (!files || files.length === 0) return;
+  const processFiles = async (fileList: File[] | FileList | null) => {
+    const selectedFiles = fileList ? Array.from(fileList) : [];
+    if (selectedFiles.length === 0) return;
+
     setIsScanning(true);
+    setScanProgress('جاري قراءة الملفات المختارة...');
     setErrorMsg('');
     setSavedNotice('');
 
@@ -285,122 +314,42 @@ export const PreInstallRecoveryView: React.FC<PreInstallRecoveryViewProps> = ({
     const summaries: ScanLogSummary[] = [];
 
     try {
-      for (const file of Array.from(files)) {
+      for (const file of selectedFiles) {
         const lower = file.name.toLowerCase();
+        setScanProgress(`جاري فحص: ${file.name}...`);
+        const buffer = await readFileAsArrayBuffer(file);
 
-        if (lower.endsWith('.zip')) {
-          const zip = await JSZip.loadAsync(file);
-          const mediaMap = new Map<string, { dataUrl: string; size: number; mime: string }>();
-          let chatTxt = '';
-          let chatTxtName = file.name;
-
-          for (const [entryName, zipEntry] of Object.entries(zip.files)) {
-            if (zipEntry.dir) continue;
-            const baseName = entryName.split('/').pop() || entryName;
-            const lowerEntry = baseName.toLowerCase();
-
-            if (lowerEntry.endsWith('.txt') && !chatTxt) {
-              chatTxt = await zipEntry.async('text');
-              chatTxtName = baseName;
-            } else if (/\.(opus|ogg|mp3|m4a|wav|jpg|jpeg|png|webp)$/i.test(lowerEntry)) {
-              const rawBlob = await zipEntry.async('blob');
-              const typedBlob = new Blob([rawBlob], { type: inferMimeFromName(baseName) });
-              const dataUrl = await fileToDataUrl(typedBlob);
-              mediaMap.set(baseName, {
-                dataUrl,
-                size: rawBlob.size,
-                mime: inferMimeFromName(baseName),
-              });
-            }
-          }
-
-          let recoveredHere = 0;
-          let deletedMarkers = 0;
-          let mediaRecovered = 0;
-
-          if (chatTxt) {
-            const report = parseWhatsAppChatExport(chatTxt, chatTxtName);
-            deletedMarkers = report.deletedMarkersFound;
-
-            for (let i = 0; i < report.entries.length; i++) {
-              const entry = report.entries[i];
-              const prevEntry = i > 0 ? report.entries[i - 1] : null;
-              const matchedMedia = entry.attachmentFileName
-                ? mediaMap.get(entry.attachmentFileName)
-                : undefined;
-
-              const id = `zip-${Date.now()}-${i}-${Math.random().toString(36).slice(2, 6)}`;
-              const content = entry.isDeletedMarker
-                ? [
-                    `أثر رسالة محذوفة (${entry.body})`,
-                    prevEntry ? `السياق السابق (${prevEntry.sender}): ${prevEntry.body}` : '',
-                  ]
-                    .filter(Boolean)
-                    .join('\n')
-                : entry.body;
-
-              const hash = await sha256Hex(`${id}:${entry.sender}:${entry.isoTimestamp}:${content}`);
-              if (matchedMedia) mediaRecovered++;
-              recoveredHere++;
-
-              staged.push({
-                id,
-                chatName: report.chatName,
-                sender: entry.sender,
-                type: entry.type,
-                content,
-                mediaDataUrl: matchedMedia?.dataUrl,
-                mediaFileName: entry.attachmentFileName,
-                mediaSizeBytes: matchedMedia?.size,
-                audioDurationSec: entry.type === 'audio' ? 5 : undefined,
-                sentAt: entry.isoTimestamp,
-                deletedAt: entry.isoTimestamp,
-                source: 'backup_archive',
-                isDeletedBySender: true,
-                isStarred: entry.isDeletedMarker,
-                sha256Hash: hash.slice(0, 16),
-              });
-            }
-          }
-
-          for (const [mName, mData] of mediaMap.entries()) {
-            const alreadyLinked = staged.some((m) => m.mediaFileName === mName);
-            if (alreadyLinked) continue;
-            const isAudio = mData.mime.startsWith('audio/');
-            const id = `zipm-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
-            const hash = await sha256Hex(`${id}:${mName}:${mData.size}`);
-            recoveredHere++;
-            mediaRecovered++;
-            staged.push({
-              id,
-              chatName: file.name.replace(/\.zip$/i, ''),
-              sender: 'أرشيف الوسائط',
-              type: isAudio ? 'audio' : 'image',
-              content: isAudio
-                ? `مقطع صوتي مستخرج من الأرشيف (${mName})`
-                : `صورة مستخرجة من الأرشيف (${mName})`,
-              mediaDataUrl: mData.dataUrl,
-              mediaFileName: mName,
-              mediaSizeBytes: mData.size,
-              audioDurationSec: isAudio ? 4 : undefined,
-              sentAt: new Date().toISOString(),
-              deletedAt: new Date().toISOString(),
-              source: 'backup_archive',
-              isDeletedBySender: true,
-              isStarred: false,
-              sha256Hash: hash.slice(0, 16),
-            });
-          }
-
+        if (buffer.byteLength === 0) {
+          const emptyMsg = `الملف «${file.name}» حجمه 0 بايت. تأكد أنه مخزن محلياً على جهازك وليس مجرد اختصار سحابي ثم أعد اختياره.`;
+          setErrorMsg(emptyMsg);
           summaries.push({
             fileName: file.name,
-            recoveredCount: recoveredHere,
-            deletedMarkersCount: deletedMarkers,
-            mediaRecoveredCount: mediaRecovered,
-            details: `تم فك ضغط الأرشيف واستخراج ${recoveredHere} سجلًا نصيًا ووسائط.`,
+            recoveredCount: 0,
+            deletedMarkersCount: 0,
+            mediaRecoveredCount: 0,
+            details: emptyMsg,
           });
-        } else if (lower.endsWith('.txt')) {
-          const text = await file.text();
+          continue;
+        }
+
+        if (isZipBuffer(buffer, file.name, file.type)) {
+          const zipRes = await extractWhatsAppZipArchive(buffer, file.name, (msg) =>
+            setScanProgress(msg)
+          );
+          if (zipRes.recoveredMessages.length > 0) {
+            staged.push(...zipRes.recoveredMessages);
+          } else {
+            setErrorMsg(zipRes.summaryDetails);
+          }
+          summaries.push({
+            fileName: file.name,
+            recoveredCount: zipRes.recoveredCount,
+            deletedMarkersCount: zipRes.deletedMarkersCount,
+            mediaRecoveredCount: zipRes.mediaRecoveredCount,
+            details: zipRes.summaryDetails,
+          });
+        } else if (lower.endsWith('.txt') || file.type === 'text/plain') {
+          const text = new TextDecoder('utf-8', { fatal: false }).decode(buffer);
           const report = parseWhatsAppChatExport(text, file.name);
           for (let i = 0; i < report.entries.length; i++) {
             const entry = report.entries[i];
@@ -436,14 +385,16 @@ export const PreInstallRecoveryView: React.FC<PreInstallRecoveryViewProps> = ({
             recoveredCount: report.entries.length,
             deletedMarkersCount: report.deletedMarkersFound,
             mediaRecoveredCount: report.mediaAttachmentsFound,
-            details: `تم فحص ${report.totalLinesScanned} سطراً واستخراج ${report.entries.length} سجل نصي.`,
+            details:
+              report.entries.length > 0
+                ? `تم فحص ${report.totalLinesScanned} سطراً واستخراج ${report.entries.length} سجل نصي.`
+                : 'لم يتم العثور على رسائل بنسق تصدير واتساب داخل هذا الملف النصي.',
           });
         } else if (
           lower.endsWith('.db') ||
           lower.endsWith('.sqlite') ||
           /\.crypt\d+$/i.test(lower)
         ) {
-          const buffer = await file.arrayBuffer();
           const result = scanMsgstoreBuffer(buffer, file.name);
 
           for (const snippet of result.extractedSnippets) {
@@ -462,6 +413,10 @@ export const PreInstallRecoveryView: React.FC<PreInstallRecoveryViewProps> = ({
               isStarred: false,
               sha256Hash: hash.slice(0, 16),
             });
+          }
+
+          if (result.extractedSnippets.length === 0) {
+            setErrorMsg(result.diagnosticMessage);
           }
 
           summaries.push({
@@ -503,6 +458,16 @@ export const PreInstallRecoveryView: React.FC<PreInstallRecoveryViewProps> = ({
             mediaRecoveredCount: 1,
             details: 'الملف جاهز للمعاينة والحفظ في الخزنة المشفرة أدناه.',
           });
+        } else {
+          const msg = `صيغة الملف «${file.name}» غير مدعومة. يرجى اختيار ملف .zip أو .txt أو msgstore.db.`;
+          setErrorMsg(msg);
+          summaries.push({
+            fileName: file.name,
+            recoveredCount: 0,
+            deletedMarkersCount: 0,
+            mediaRecoveredCount: 0,
+            details: msg,
+          });
         }
       }
 
@@ -514,6 +479,7 @@ export const PreInstallRecoveryView: React.FC<PreInstallRecoveryViewProps> = ({
       setErrorMsg(err instanceof Error ? err.message : 'حدث خطأ أثناء قراءة الملفات المحددة.');
     } finally {
       setIsScanning(false);
+      setScanProgress('');
     }
   };
 
@@ -669,7 +635,25 @@ export const PreInstallRecoveryView: React.FC<PreInstallRecoveryViewProps> = ({
 
         {/* File Upload / msgstore.db / APK Device Scan */}
         <section className="rounded-2xl border border-slate-200 bg-white p-6 flex flex-col justify-between">
-          <div className="flex flex-1 flex-col items-center justify-center rounded-2xl border-2 border-dashed border-slate-300 bg-slate-50/60 px-6 py-8 text-center">
+          <div
+            onDragOver={(e) => {
+              e.preventDefault();
+              if (!isScanning) setIsDragging(true);
+            }}
+            onDragLeave={() => setIsDragging(false)}
+            onDrop={(e) => {
+              e.preventDefault();
+              setIsDragging(false);
+              if (!isScanning && e.dataTransfer?.files?.length) {
+                void processFiles(Array.from(e.dataTransfer.files));
+              }
+            }}
+            className={`flex flex-1 flex-col items-center justify-center rounded-2xl border-2 border-dashed px-6 py-8 text-center transition-colors ${
+              isDragging
+                ? 'border-[#0D7A5F] bg-[#0D7A5F]/5'
+                : 'border-slate-300 bg-slate-50/60'
+            }`}
+          >
             <div className="flex h-12 w-12 items-center justify-center rounded-2xl bg-[#0D7A5F]/10 text-[#0D7A5F]">
               <Upload className="h-6 w-6" />
             </div>
@@ -677,22 +661,36 @@ export const PreInstallRecoveryView: React.FC<PreInstallRecoveryViewProps> = ({
               رفع ملفات النسخ الاحتياطية أو قاعدة البيانات
             </h2>
             <p className="mt-1 text-xs leading-relaxed text-slate-500">
-              يدعم ملفات <span className="font-mono-num" dir="ltr">.txt / .zip / msgstore.db / .crypt14 / .opus / .jpg</span>
+              يدعم ملفات <span className="font-mono-num" dir="ltr">.zip / .txt / msgstore.db / .crypt14 / .opus / .jpg</span>
             </p>
 
             <div className="mt-5 flex flex-wrap items-center justify-center gap-3">
-              <label className="flex min-h-[46px] cursor-pointer items-center gap-2 rounded-xl bg-slate-900 px-5 py-2.5 text-xs font-semibold text-white transition-colors hover:bg-slate-800">
+              <input
+                ref={fileInputRef}
+                id="whatsapp-file-upload"
+                type="file"
+                multiple
+                accept="*/*"
+                onChange={(e) => {
+                  const snapshot = Array.from(e.target.files || []);
+                  e.target.value = '';
+                  if (snapshot.length > 0) {
+                    void processFiles(snapshot);
+                  }
+                }}
+                disabled={isScanning}
+                className="sr-only"
+                tabIndex={-1}
+              />
+              <button
+                type="button"
+                onClick={() => fileInputRef.current?.click()}
+                disabled={isScanning}
+                className="flex min-h-[46px] cursor-pointer items-center gap-2 rounded-xl bg-slate-900 px-5 py-2.5 text-xs font-semibold text-white transition-colors hover:bg-slate-800 disabled:opacity-60"
+              >
                 <Database className="h-4 w-4" />
-                <span>{isScanning ? 'جاري الفحص...' : 'اختيار ملفات من الجهاز'}</span>
-                <input
-                  type="file"
-                  multiple
-                  accept=".txt,.zip,.db,.sqlite,.crypt12,.crypt14,.crypt15,.opus,.ogg,.mp3,.m4a,.wav,.aac,.jpg,.jpeg,.png,.webp"
-                  onChange={(e) => processFiles(e.target.files)}
-                  disabled={isScanning}
-                  className="sr-only"
-                />
-              </label>
+                <span>{isScanning ? 'جاري فحص الملف...' : 'اختيار ملف ZIP / TXT / DB'}</span>
+              </button>
 
               <button
                 type="button"
@@ -792,6 +790,17 @@ export const PreInstallRecoveryView: React.FC<PreInstallRecoveryViewProps> = ({
         </section>
       )}
 
+      {isScanning && scanProgress && (
+        <div
+          role="status"
+          data-testid="zip-scan-progress"
+          className="flex items-center gap-2.5 rounded-xl border border-emerald-200 bg-emerald-50/80 px-4 py-3 text-xs font-medium text-[#0D7A5F]"
+        >
+          <Loader2 className="h-4 w-4 shrink-0 animate-spin" />
+          <span>{scanProgress}</span>
+        </div>
+      )}
+
       {errorMsg && (
         <div role="alert" className="rounded-xl border border-rose-200 bg-rose-50 px-4 py-3 text-xs text-rose-700">
           {errorMsg}
@@ -886,6 +895,12 @@ export const PreInstallRecoveryView: React.FC<PreInstallRecoveryViewProps> = ({
                       <span className="font-bold text-slate-900">{item.sender}</span>
                       <span aria-hidden="true">·</span>
                       <span>{item.chatName}</span>
+                      {item.isStarred && (
+                        <>
+                          <span aria-hidden="true">·</span>
+                          <span className="font-semibold text-rose-700">أثر رسالة محذوفة</span>
+                        </>
+                      )}
                     </div>
                     <p className="mt-1 text-sm leading-relaxed text-slate-800 whitespace-pre-wrap">
                       {item.content}

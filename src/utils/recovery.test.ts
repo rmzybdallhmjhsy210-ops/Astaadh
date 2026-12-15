@@ -1,5 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import JSZip from 'jszip';
 import {
   computeRecoveryStats,
   filterMessages,
@@ -12,6 +13,7 @@ import {
 } from './cryptoVault';
 import { scanMsgstoreBuffer } from './sqliteScanner';
 import { parseSmsFileOrText, scanMmssmsBuffer } from './smsParser';
+import { extractWhatsAppZipArchive, isZipBuffer } from './zipChatExtractor';
 import { RecoveredMessage } from '../types/recovery';
 
 test('parseWhatsAppChatExport detects Arabic deleted markers, audio, and image attachments', () => {
@@ -242,5 +244,51 @@ test('filterMessages and computeRecoveryStats filter SMS vs WhatsApp channels ac
   });
   assert.equal(onlySms.length, 1);
   assert.equal(onlySms[0].id, 'sms1');
+});
+
+test('parseWhatsAppChatExport handles UTF-8 BOM, Arabic comma (،), YYYY/MM/DD, and Eastern Arabic digits', () => {
+  const sample = [
+    '\uFEFF١٤/١٢/٢٠٢٦، ٩:١٥ ص - أحمد: مرحباً رقم العقد 5501',
+    '2026/12/14، 9:16 ص - أحمد: حُذفت هذه الرسالة',
+    '14.12.2026 09:18 - أحمد: تم مسح هذه الرسالة',
+  ].join('\n');
+
+  const report = parseWhatsAppChatExport(sample, '_chat.txt');
+  assert.equal(report.entries.length, 3);
+  assert.equal(report.deletedMarkersFound, 2);
+  assert.equal(report.entries[0].sender, 'أحمد');
+  assert.equal(report.entries[1].isDeletedMarker, true);
+  assert.equal(report.entries[2].isDeletedMarker, true);
+});
+
+test('isZipBuffer and extractWhatsAppZipArchive extract Arabic chat exports, deleted markers, and linked media', async () => {
+  const zip = new JSZip();
+  zip.file(
+    '_chat.txt',
+    [
+      '\uFEFF14/12/2026، 9:15 ص - خالد: أرسلت لك فاتورة الدفع',
+      '14/12/2026، 9:16 ص - خالد: تم حذف هذه الرسالة',
+      '14/12/2026، 9:17 ص - خالد: <مرفق: IMG-20261214-WA0099.jpg>',
+    ].join('\n')
+  );
+  zip.file('IMG-20261214-WA0099.jpg', new Uint8Array([0xff, 0xd8, 0xff, 0xe0, 0x00, 0x10]));
+
+  const zipBytes = await zip.generateAsync({ type: 'uint8array' });
+  const zipBuf: ArrayBuffer = new Uint8Array(zipBytes).buffer;
+
+  // Detects ZIP by magic bytes even when Android picker omits .zip extension and MIME type
+  assert.equal(isZipBuffer(zipBuf, 'document_1042', ''), true);
+
+  const result = await extractWhatsAppZipArchive(zipBuf, 'دردشة_واتساب.zip');
+  assert.equal(result.recoveredCount, 3);
+  assert.equal(result.deletedMarkersCount, 1);
+  assert.equal(result.mediaRecoveredCount, 1);
+  assert.equal(result.recoveredMessages[1].isStarred, true);
+  assert.match(result.recoveredMessages[1].content, /أرسلت لك فاتورة الدفع/);
+  assert.ok(result.recoveredMessages[2].mediaDataUrl?.startsWith('data:image/jpeg;base64,'));
+
+  const corruptBuf = new Uint8Array([1, 2, 3, 4, 5, 6]).buffer;
+  assert.equal(isZipBuffer(corruptBuf, 'broken.bin', ''), false);
+  await assert.rejects(() => extractWhatsAppZipArchive(corruptBuf, 'broken.zip'));
 });
 

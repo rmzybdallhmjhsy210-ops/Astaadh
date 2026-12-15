@@ -1,20 +1,24 @@
 import { MessageFilterOptions, RecoveredMessage, RecoverySource, RecoveryStats } from '../types/recovery';
 
-const BIDI_MARKS_REGEX = /[\u200e\u200f\u202a-\u202e\u2066-\u2069]/g;
+const BIDI_MARKS_REGEX = /[\uFEFF\u200e\u200f\u202a-\u202e\u2066-\u2069]/g;
 
 // Matches:
 // [14/12/2026, 08:30:12] Sender: Message
 // 14/12/2026, 8:30 ص - Sender: Message
-// 12/14/26, 8:30 PM - Sender: Message
+// 14/12/2026، 8:30 ص - Sender: Message (Arabic comma)
+// 2026-12-14, 08:30 - Sender: Message
+// 14.12.2026 08:30 - Sender: Message
 const LINE_PATTERNS: RegExp[] = [
-  /^\[(\d{1,2}\/\d{1,2}\/\d{2,4}),\s*([^\]]+)\]\s+([^:]+?):\s*(.*)$/,
-  /^(\d{1,2}\/\d{1,2}\/\d{2,4}),\s*([^\-]+?)\s+-\s+([^:]+?):\s*(.*)$/,
+  /^\[(\d{1,4}[\/.\-]\d{1,2}[\/.\-]\d{1,4})[,،\s]+([^\]]+)\]\s+([^:]+?):\s*(.*)$/,
+  /^(\d{1,4}[\/.\-]\d{1,2}[\/.\-]\d{1,4})[,،\s]+([^\-]+?)\s+-\s+([^:]+?):\s*(.*)$/,
 ];
 
 const DELETED_MARKERS = [
   'تم حذف هذه الرسالة',
+  'حُذفت هذه الرسالة',
   'لقد حذفت هذه الرسالة',
   'حذفت هذه الرسالة',
+  'تم مسح هذه الرسالة',
   'this message was deleted',
   'you deleted this message',
   'message was deleted',
@@ -48,28 +52,45 @@ export interface WhatsAppParseReport {
   textMessagesFound: number;
 }
 
+function normalizeDigits(input: string): string {
+  return input.replace(/[٠-٩]/g, (d) => String(d.charCodeAt(0) - 0x0660));
+}
+
 export function cleanBidi(input: string): string {
-  return input.replace(BIDI_MARKS_REGEX, '').trim();
+  return normalizeDigits(input.replace(BIDI_MARKS_REGEX, '')).trim();
 }
 
 export function parseWhatsAppTimestamp(rawDate: string, rawTime: string): string {
-  const dateParts = rawDate.trim().split('/').map((p) => parseInt(p, 10));
+  const dateParts = cleanBidi(rawDate)
+    .split(/[\/.\-]/)
+    .map((p) => parseInt(p, 10));
   if (dateParts.length !== 3 || dateParts.some(Number.isNaN)) {
     return new Date().toISOString();
   }
 
-  let day = dateParts[0];
-  let month = dateParts[1];
-  let year = dateParts[2];
-  if (year < 100) year += 2000;
-  // Handle MM/DD/YYYY when second component > 12
-  if (month > 12 && day <= 12) {
-    const tmp = day;
-    day = month;
-    month = tmp;
+  let day: number;
+  let month: number;
+  let year: number;
+
+  if (dateParts[0] >= 1900) {
+    // YYYY/MM/DD
+    year = dateParts[0];
+    month = dateParts[1];
+    day = dateParts[2];
+  } else {
+    day = dateParts[0];
+    month = dateParts[1];
+    year = dateParts[2];
+    if (year < 100) year += 2000;
+    // Handle MM/DD/YYYY when second component > 12
+    if (month > 12 && day <= 12) {
+      const tmp = day;
+      day = month;
+      month = tmp;
+    }
   }
 
-  const normalizedTime = rawTime
+  const normalizedTime = cleanBidi(rawTime)
     .replace('ص', 'AM')
     .replace('م', 'PM')
     .trim();
