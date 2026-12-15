@@ -211,7 +211,7 @@ export async function extractWhatsAppZipArchive(
           sentAt: entry.isoTimestamp,
           deletedAt: entry.isoTimestamp,
           source: 'backup_archive',
-          isDeletedBySender: true,
+          isDeletedBySender: entry.isDeletedMarker,
           isStarred: entry.isDeletedMarker,
           sha256Hash: hash.slice(0, 16),
         });
@@ -239,7 +239,7 @@ export async function extractWhatsAppZipArchive(
           sentAt: new Date().toISOString(),
           deletedAt: new Date().toISOString(),
           source: 'backup_archive',
-          isDeletedBySender: true,
+          isDeletedBySender: isDel,
           isStarred: isDel,
           sha256Hash: hash.slice(0, 16),
         });
@@ -263,8 +263,8 @@ export async function extractWhatsAppZipArchive(
       sender: 'أرشيف الوسائط',
       type: isAudio ? 'audio' : 'image',
       content: isAudio
-        ? `مقطع صوتي مستخرج من الأرشيف (${mData.originalName})`
-        : `صورة مستخرجة من الأرشيف (${mData.originalName})`,
+        ? `ملف صوتي متبقٍ بالأرشيف غير مرتبط بنص المحادثة (${mData.originalName})`
+        : `صورة متبقية بالأرشيف غير مرتبطة بنص المحادثة (${mData.originalName})`,
       mediaDataUrl: mData.dataUrl,
       mediaFileName: mData.originalName,
       mediaSizeBytes: mData.size,
@@ -278,6 +278,9 @@ export async function extractWhatsAppZipArchive(
     });
   }
 
+  const nonDeletedCount = staged.filter((m) => !m.isDeletedBySender).length;
+  const deletedOnlyCount = staged.filter((m) => m.isDeletedBySender).length;
+
   return {
     recoveredMessages: staged,
     recoveredCount: staged.length,
@@ -285,7 +288,7 @@ export async function extractWhatsAppZipArchive(
     mediaRecoveredCount: mediaRecovered,
     summaryDetails:
       staged.length > 0
-        ? `تم فك ضغط الأرشيف واستخراج ${staged.length} سجلًا (${deletedMarkers} علامة حذف، ${mediaRecovered} وسائط). راجع النتائج بالأسفل ثم اضغط حفظ.`
+        ? `تم فك ضغط الأرشيف: ${deletedOnlyCount} علامة حذف/ملف غير مرتبط، و${nonDeletedCount} رسالة عادية غير محذوفة (مفصولة عن المحذوفات).`
         : `تم فتح ${fileName} (${entries.length} ملف)، لكنه لا يحتوي على نصوص محادثة .txt أو وسائط مدعومة.`,
   };
 }

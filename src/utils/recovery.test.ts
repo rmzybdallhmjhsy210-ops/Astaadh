@@ -283,7 +283,10 @@ test('isZipBuffer and extractWhatsAppZipArchive extract Arabic chat exports, del
   assert.equal(result.recoveredCount, 3);
   assert.equal(result.deletedMarkersCount, 1);
   assert.equal(result.mediaRecoveredCount, 1);
+  assert.equal(result.recoveredMessages[0].isDeletedBySender, false);
+  assert.equal(result.recoveredMessages[1].isDeletedBySender, true);
   assert.equal(result.recoveredMessages[1].isStarred, true);
+  assert.equal(result.recoveredMessages[2].isDeletedBySender, false);
   assert.match(result.recoveredMessages[1].content, /أرسلت لك فاتورة الدفع/);
   assert.ok(result.recoveredMessages[2].mediaDataUrl?.startsWith('data:image/jpeg;base64,'));
 

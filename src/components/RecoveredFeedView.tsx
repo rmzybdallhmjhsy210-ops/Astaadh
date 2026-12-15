@@ -631,8 +631,8 @@ export const RecoveredFeedView: React.FC<RecoveredFeedViewProps> = ({
               </p>
               <p className="mx-auto mt-2 max-w-xl text-sm leading-relaxed text-slate-600">
                 {isDeletedTab
-                  ? 'عندما يحذف المرسل رسالة على واتساب (ويصل إشعار «تم حذف هذه الرسالة»)، ستظهر هنا تلقائياً ومفصولة تماماً عن الرسائل العادية غير المحذوفة. لاسترجاع رسائل نصية محذوفة مسبقاً، استخدم واجهة استعادة النصوص المحذوفة.'
-                  : 'يحتفظ التطبيق هنا بنسخة وقائية من الإشعارات الواردة، وينقلها تلقائياً إلى قسم المحذوفات فور حذفها من المرسل.'}
+                  ? 'عندما يحذف المرسل رسالة على واتساب بعد تفعيل مراقبة الإشعارات، يظهر نصها الأصلي أو ملفها الصوتي/الصوري هنا تلقائياً ومفصولاً عن الرسائل العادية. وللرسائل المحذوفة قبل التثبيت يلزم وجود نسخة msgstore.db سابقة للحذف أو بقايا وسائط في مجلدات الجهاز.'
+                  : 'يحتفظ التطبيق هنا بنسخة وقائية من الإشعارات الواردة ورسائل الأرشيف العادية غير المحذوفة، ولا يصنفها كمحذوفة إلا إذا حذفها المرسل.'}
               </p>
               <div className="mt-6 flex flex-wrap items-center justify-center gap-3">
                 <button
@@ -708,7 +708,13 @@ export const RecoveredFeedView: React.FC<RecoveredFeedViewProps> = ({
                             msg.isDeletedBySender ? 'text-rose-700' : 'text-[#0D7A5F]'
                           }`}
                         >
-                          {msg.isDeletedBySender ? 'محذوفة من المرسل' : 'مرصودة وقائياً (غير محذوفة)'}
+                          {msg.isDeletedBySender
+                            ? msg.source === 'backup_archive' && msg.content.startsWith('أثر رسالة محذوفة')
+                              ? 'أثر رسالة محذوفة (من التصدير)'
+                              : 'محذوفة من المرسل'
+                            : msg.source === 'backup_archive'
+                              ? 'رسالة أرشيفية عادية (غير محذوفة)'
+                              : 'مرصودة وقائياً (غير محذوفة)'}
                         </span>
                         <span aria-hidden="true">·</span>
                         <span className="font-semibold text-slate-700">

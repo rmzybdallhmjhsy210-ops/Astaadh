@@ -243,10 +243,31 @@ export async function initializeAndLoadVault(
     meta.saltBase64
   );
 
+  let migrated = false;
+  const normalized = decrypted.map((msg) => {
+    if (
+      msg.source === 'backup_archive' &&
+      msg.isDeletedBySender &&
+      !msg.id.startsWith('seed-') &&
+      !msg.isStarred &&
+      !/أثر رسالة محذوفة|تم حذف|حُذفت|تم مسح|message was deleted|you deleted|أرشيف الوسائط|متبقٍ بالأرشيف|متبقية بالأرشيف/i.test(
+        msg.content
+      )
+    ) {
+      migrated = true;
+      return { ...msg, isDeletedBySender: false };
+    }
+    return msg;
+  });
+
+  if (migrated) {
+    await saveMessagesToVault(normalized, effectivePass, meta);
+  }
+
   return {
     status: 'unlocked',
     meta,
-    messages: decrypted,
+    messages: normalized,
     encryptedByteSize: existingBlob.byteSize,
   };
 }

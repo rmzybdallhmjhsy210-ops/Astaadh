@@ -97,17 +97,24 @@ export const PreInstallRecoveryView: React.FC<PreInstallRecoveryViewProps> = ({
   const [savedNotice, setSavedNotice] = useState('');
   const [systemScanReport, setSystemScanReport] = useState<SystemFileScanReport | null>(null);
   const [isDragging, setIsDragging] = useState(false);
+  const [candidateScope, setCandidateScope] = useState<'all' | 'deleted_only'>('all');
   const fileInputRef = useRef<HTMLInputElement | null>(null);
 
   const isApkRuntime = isNativeAndroidRuntime();
 
+  const deletedCandidateCount = useMemo(
+    () => candidates.filter((c) => c.isDeletedBySender).length,
+    [candidates]
+  );
+
   const filteredCandidates = useMemo(() => {
     const q = candidateSearch.trim().toLowerCase();
-    if (!q) return candidates;
-    return candidates.filter((c) =>
-      `${c.sender} ${c.chatName} ${c.content}`.toLowerCase().includes(q)
-    );
-  }, [candidates, candidateSearch]);
+    return candidates.filter((c) => {
+      if (candidateScope === 'deleted_only' && !c.isDeletedBySender) return false;
+      if (!q) return true;
+      return `${c.sender} ${c.chatName} ${c.content}`.toLowerCase().includes(q);
+    });
+  }, [candidates, candidateSearch, candidateScope]);
 
   const selectedCount = useMemo(
     () => candidates.filter((c) => selectedIds[c.id]).length,
@@ -116,10 +123,18 @@ export const PreInstallRecoveryView: React.FC<PreInstallRecoveryViewProps> = ({
 
   const stageCandidates = (items: RecoveredMessage[], autoSelectAll = true) => {
     setCandidates((prev) => [...items, ...prev]);
+    const hasConfirmedDeleted = items.some((it) => it.isDeletedBySender);
+    if (hasConfirmedDeleted) {
+      setCandidateScope('deleted_only');
+    } else {
+      setCandidateScope('all');
+    }
     if (autoSelectAll) {
       setSelectedIds((prev) => {
         const next = { ...prev };
-        for (const it of items) next[it.id] = true;
+        for (const it of items) {
+          next[it.id] = hasConfirmedDeleted ? it.isDeletedBySender : true;
+        }
         return next;
       });
     }
@@ -133,7 +148,15 @@ export const PreInstallRecoveryView: React.FC<PreInstallRecoveryViewProps> = ({
       return;
     }
     await onImportRecoveredBatch(chosen);
-    setSavedNotice(`تم حفظ ${chosen.length} رسالة مستعادة مشفرة في قسم «الرسائل المحذوفة».`);
+    const delCount = chosen.filter((c) => c.isDeletedBySender).length;
+    const normalCount = chosen.length - delCount;
+    setSavedNotice(
+      delCount > 0 && normalCount === 0
+        ? `تم حفظ ${delCount} سجل حذف/استرجاع مشفر في قسم «الرسائل المحذوفة».`
+        : normalCount > 0 && delCount === 0
+          ? `تم حفظ ${normalCount} رسالة أرشيفية عادية في قسم «سجل الرصد الوقائي غير المحذوف».`
+          : `تم حفظ ${delCount} سجل محذوف في المحذوفات و${normalCount} رسالة عادية في السجل غير المحذوف.`
+    );
     setCandidates([]);
     setSelectedIds({});
   };
@@ -191,7 +214,7 @@ export const PreInstallRecoveryView: React.FC<PreInstallRecoveryViewProps> = ({
             sentAt: entry.isoTimestamp,
             deletedAt: entry.isoTimestamp,
             source: 'backup_archive',
-            isDeletedBySender: true,
+            isDeletedBySender: false,
             isStarred: false,
             sha256Hash: hash.slice(0, 16),
           });
@@ -205,6 +228,7 @@ export const PreInstallRecoveryView: React.FC<PreInstallRecoveryViewProps> = ({
         .filter((l) => l.length > 1);
       for (let i = 0; i < lines.length; i++) {
         const line = lines[i];
+        const isDel = /تم حذف|حُذفت|message was deleted/i.test(line);
         const id = `raw-${Date.now()}-${i}`;
         const hash = await sha256Hex(`${id}:${line}`);
         extracted.push({
@@ -216,8 +240,8 @@ export const PreInstallRecoveryView: React.FC<PreInstallRecoveryViewProps> = ({
           sentAt: new Date().toISOString(),
           deletedAt: new Date().toISOString(),
           source: 'backup_archive',
-          isDeletedBySender: true,
-          isStarred: false,
+          isDeletedBySender: isDel,
+          isStarred: isDel,
           sha256Hash: hash.slice(0, 16),
         });
       }
@@ -374,7 +398,7 @@ export const PreInstallRecoveryView: React.FC<PreInstallRecoveryViewProps> = ({
               sentAt: entry.isoTimestamp,
               deletedAt: entry.isoTimestamp,
               source: 'backup_archive',
-              isDeletedBySender: true,
+              isDeletedBySender: entry.isDeletedMarker,
               isStarred: entry.isDeletedMarker,
               sha256Hash: hash.slice(0, 16),
             });
@@ -526,7 +550,7 @@ export const PreInstallRecoveryView: React.FC<PreInstallRecoveryViewProps> = ({
           sentAt: entry.isoTimestamp,
           deletedAt: entry.isoTimestamp,
           source: 'backup_archive',
-          isDeletedBySender: true,
+          isDeletedBySender: entry.isDeletedMarker,
           isStarred: entry.isDeletedMarker,
           sha256Hash: hash.slice(0, 16),
         });
@@ -832,7 +856,7 @@ export const PreInstallRecoveryView: React.FC<PreInstallRecoveryViewProps> = ({
                 الرسائل المستخرجة للمراجعة ({candidates.length})
               </h2>
               <p className="text-xs text-slate-500">
-                اختر الرسائل المهمة التي تريد حفظها في خزنتك المحلية المشفرة.
+                تم فصل علامات الحذف عن الرسائل العادية تلقائياً لئلا تُصنّف الرسائل غير المحذوفة كمحذوفة.
               </p>
             </div>
 
@@ -840,14 +864,17 @@ export const PreInstallRecoveryView: React.FC<PreInstallRecoveryViewProps> = ({
               <button
                 type="button"
                 onClick={() => {
-                  const allChecked = selectedCount === candidates.length;
-                  const next: Record<string, boolean> = {};
-                  for (const c of candidates) next[c.id] = !allChecked;
+                  const visibleIds = filteredCandidates.map((c) => c.id);
+                  const allVisibleChecked = visibleIds.length > 0 && visibleIds.every((id) => selectedIds[id]);
+                  const next = { ...selectedIds };
+                  for (const id of visibleIds) next[id] = !allVisibleChecked;
                   setSelectedIds(next);
                 }}
                 className="min-h-[40px] rounded-xl border border-slate-300 px-3.5 py-2 text-xs font-semibold text-slate-700 hover:bg-slate-50"
               >
-                {selectedCount === candidates.length ? 'إلغاء تحديد الكل' : 'تحديد الكل'}
+                {filteredCandidates.length > 0 && filteredCandidates.every((c) => selectedIds[c.id])
+                  ? 'إلغاء تحديد المعروض'
+                  : 'تحديد المعروض'}
               </button>
               <button
                 type="button"
@@ -857,6 +884,38 @@ export const PreInstallRecoveryView: React.FC<PreInstallRecoveryViewProps> = ({
                 حفظ المحدد في الخزنة ({selectedCount})
               </button>
             </div>
+          </div>
+
+          {candidates.some((c) => c.source === 'backup_archive' && c.isDeletedBySender) && (
+            <div className="rounded-xl border border-amber-200 bg-amber-50/80 px-4 py-3 text-xs leading-relaxed text-amber-950">
+              <span className="font-bold">لماذا يظهر «تم حذف هذه الرسالة» داخل ملف التصدير (.zip)؟</span>{' '}
+              لأن واتساب نفسه يستبدل النص المحذوف بهذه العبارة قبل التصدير ولا يترك النص الأصلي داخل ملف <span className="font-mono-num" dir="ltr">_chat.txt</span>. لاستعادة نصوص حُذفت قبل التثبيت يلزم نسخة قاعدة بيانات <span className="font-mono-num" dir="ltr">msgstore.db</span> سابقة للحذف، أما أي رسالة تُحذف بعد تفعيل مراقبة الإشعارات في «أثر» فيُحفظ نصها الكامل تلقائياً.
+            </div>
+          )}
+
+          <div className="flex flex-wrap items-center gap-2">
+            <button
+              type="button"
+              onClick={() => setCandidateScope('deleted_only')}
+              className={`min-h-[38px] rounded-xl px-3.5 py-1.5 text-xs font-semibold transition-colors ${
+                candidateScope === 'deleted_only'
+                  ? 'bg-rose-700 text-white'
+                  : 'border border-slate-200 bg-slate-50 text-slate-700 hover:bg-slate-100'
+              }`}
+            >
+              علامات الحذف والملفات المفقودة ({deletedCandidateCount})
+            </button>
+            <button
+              type="button"
+              onClick={() => setCandidateScope('all')}
+              className={`min-h-[38px] rounded-xl px-3.5 py-1.5 text-xs font-semibold transition-colors ${
+                candidateScope === 'all'
+                  ? 'bg-slate-900 text-white'
+                  : 'border border-slate-200 bg-slate-50 text-slate-700 hover:bg-slate-100'
+              }`}
+            >
+              كل محتوى الأرشيف ({candidates.length})
+            </button>
           </div>
 
           <div className="relative">
@@ -875,40 +934,44 @@ export const PreInstallRecoveryView: React.FC<PreInstallRecoveryViewProps> = ({
           </div>
 
           <div className="max-h-96 divide-y divide-slate-200 overflow-y-auto rounded-xl border border-slate-200">
-            {filteredCandidates.map((item) => {
-              const checked = Boolean(selectedIds[item.id]);
-              return (
-                <label
-                  key={item.id}
-                  className="flex cursor-pointer items-start gap-3 p-3.5 hover:bg-slate-50"
-                >
-                  <input
-                    type="checkbox"
-                    checked={checked}
-                    onChange={() =>
-                      setSelectedIds((prev) => ({ ...prev, [item.id]: !prev[item.id] }))
-                    }
-                    className="mt-1 h-4 w-4 accent-[#0D7A5F]"
-                  />
-                  <div className="min-w-0 flex-1">
-                    <div className="flex flex-wrap items-center gap-2 text-xs text-slate-500">
-                      <span className="font-bold text-slate-900">{item.sender}</span>
-                      <span aria-hidden="true">·</span>
-                      <span>{item.chatName}</span>
-                      {item.isStarred && (
-                        <>
-                          <span aria-hidden="true">·</span>
-                          <span className="font-semibold text-rose-700">أثر رسالة محذوفة</span>
-                        </>
-                      )}
+            {filteredCandidates.length === 0 ? (
+              <div className="p-6 text-center text-xs text-slate-500">
+                لا توجد علامات حذف مسجلة ضمن التصفية الحالية. اضغط «كل محتوى الأرشيف» لعرض الرسائل العادية.
+              </div>
+            ) : (
+              filteredCandidates.map((item) => {
+                const checked = Boolean(selectedIds[item.id]);
+                return (
+                  <label
+                    key={item.id}
+                    className="flex cursor-pointer items-start gap-3 p-3.5 hover:bg-slate-50"
+                  >
+                    <input
+                      type="checkbox"
+                      checked={checked}
+                      onChange={() =>
+                        setSelectedIds((prev) => ({ ...prev, [item.id]: !prev[item.id] }))
+                      }
+                      className="mt-1 h-4 w-4 accent-[#0D7A5F]"
+                    />
+                    <div className="min-w-0 flex-1">
+                      <div className="flex flex-wrap items-center gap-2 text-xs text-slate-500">
+                        <span className="font-bold text-slate-900">{item.sender}</span>
+                        <span aria-hidden="true">·</span>
+                        <span>{item.chatName}</span>
+                        <span aria-hidden="true">·</span>
+                        <span className={item.isDeletedBySender ? 'font-semibold text-rose-700' : 'font-medium text-[#0D7A5F]'}>
+                          {item.isDeletedBySender ? 'أثر رسالة محذوفة / مسترجعة' : 'رسالة عادية (غير محذوفة)'}
+                        </span>
+                      </div>
+                      <p className="mt-1 text-sm leading-relaxed text-slate-800 whitespace-pre-wrap">
+                        {item.content}
+                      </p>
                     </div>
-                    <p className="mt-1 text-sm leading-relaxed text-slate-800 whitespace-pre-wrap">
-                      {item.content}
-                    </p>
-                  </div>
-                </label>
-              );
-            })}
+                  </label>
+                );
+              })
+            )}
           </div>
         </section>
       )}
