@@ -24,6 +24,16 @@ jobs:
           distribution: 'temurin'
           java-version: '17'
 
+      - name: Cache Gradle packages
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.gradle/caches
+            ~/.gradle/wrapper
+          key: gradle-athar-${{ runner.os }}-cap6
+          restore-keys: |
+            gradle-athar-${{ runner.os }}-
+
       - name: Install dependencies & build web bundle
         run: |
           npm install --legacy-peer-deps --no-audit --no-fund
@@ -48,7 +58,15 @@ jobs:
         run: |
           cd android
           chmod +x gradlew
-          ./gradlew assembleDebug --no-daemon
+          for attempt in 1 2 3; do
+            echo "Gradle assembleDebug attempt $attempt/3..."
+            if ./gradlew assembleDebug --no-daemon --max-workers=2; then
+              exit 0
+            fi
+            echo "Attempt $attempt failed; waiting 20s before retry..."
+            sleep 20
+          done
+          exit 1
 
       - name: Upload APK Artifact
         uses: actions/upload-artifact@v4
